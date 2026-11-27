@@ -30,6 +30,7 @@
 pub mod codec;
 pub mod coords;
 pub mod lattice;
+pub mod pdf;
 pub mod retrieval;
 pub mod tokens;
 

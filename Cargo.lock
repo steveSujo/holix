@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "singular-core-verified"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "singular-pdf-rs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "singular-core-verified",
 ]
 
 [[package]]
 name = "singular-rs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "singular-core-verified",
  "singular-pdf-rs",
