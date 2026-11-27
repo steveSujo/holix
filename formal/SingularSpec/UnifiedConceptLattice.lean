@@ -5,6 +5,7 @@ namespace singular
 
 structure ConceptNode where
   id : String
+  rank : Nat
   gistTokens : List Token
   deriving DecidableEq, Repr
 
@@ -43,6 +44,16 @@ inductive ReachesNode (lattice : ConceptLattice) : String → String → Nat →
 def ConceptLattice.isAcyclic (lattice : ConceptLattice) : Prop :=
   ∀ nodeId steps, steps > 0 → ¬ ReachesNode lattice nodeId nodeId steps
 
+@[simp] def ConceptLattice.hasUniqueNodeIds (lattice : ConceptLattice) : Prop :=
+  ∀ n1 ∈ lattice.nodes, ∀ n2 ∈ lattice.nodes, n1.id = n2.id → n1.rank = n2.rank
+
+@[simp] def ConceptLattice.respectsRankOrder (lattice : ConceptLattice) : Prop :=
+  lattice.hasUniqueNodeIds ∧
+  ∀ srcId dstId role,
+    UpwardEdge.mk (.concept srcId) dstId role ∈ lattice.edges →
+    ∃ srcNode ∈ lattice.nodes, ∃ dstNode ∈ lattice.nodes,
+      srcNode.id = srcId ∧ dstNode.id = dstId ∧ srcNode.rank < dstNode.rank
+
 @[simp] def ConceptLattice.connectedInTwoHops (lattice : ConceptLattice)
     (a b : NodeRef) (intersectionId : String) : Prop :=
   (∃ r1, UpwardEdge.mk a intersectionId r1 ∈ lattice.edges) ∧
@@ -58,10 +69,34 @@ def ConceptLattice.isAcyclic (lattice : ConceptLattice) : Prop :=
     UpwardEdge.mk (.projection projId proj) targetId role ∈ lattice.edges →
     ¬ proj.isOnlyOpaque
 
+theorem reaches_increases_rank (lattice : ConceptLattice)
+    (h_rank : lattice.respectsRankOrder)
+    (src dst : String) (steps : Nat)
+    (h_reach : ReachesNode lattice src dst steps) :
+    ∃ srcNode ∈ lattice.nodes, ∃ dstNode ∈ lattice.nodes,
+      srcNode.id = src ∧ dstNode.id = dst ∧ srcNode.rank < dstNode.rank := by
+  induction h_reach with
+  | direct s d r h_edge =>
+    exact h_rank.2 s d r h_edge
+  | step s m d r n h_edge _ ih =>
+    obtain ⟨sNode, hs, mNode1, hm1, hsid, hmid1, hlt1⟩ := h_rank.2 s m r h_edge
+    obtain ⟨mNode2, hm2, dNode, hd, hmid2, hdid, hlt2⟩ := ih
+    have heq : mNode1.rank = mNode2.rank := h_rank.1 mNode1 hm1 mNode2 hm2 (hmid1.trans hmid2.symm)
+    exact ⟨sNode, hs, dNode, hd, hsid, hdid, Nat.lt_trans hlt1 (heq ▸ hlt2)⟩
+
+theorem rank_order_implies_acyclic (lattice : ConceptLattice)
+    (h_rank : lattice.respectsRankOrder) :
+    lattice.isAcyclic := by
+  intro nodeId steps _ h_reach
+  obtain ⟨n1, hn1, n2, hn2, hid1, hid2, hlt⟩ :=
+    reaches_increases_rank lattice h_rank nodeId nodeId steps h_reach
+  have heq : n1.rank = n2.rank := h_rank.1 n1 hn1 n2 hn2 (hid1.trans hid2.symm)
+  omega
+
 theorem lattice_acyclicity (lattice : ConceptLattice) (h_dag : lattice.isAcyclic)
     (nodeId : String) (steps : Nat) (h_pos : steps > 0) :
     ¬ ReachesNode lattice nodeId nodeId steps := by
-  induction lattice generalizing h_pos <;> simp_all [ConceptLattice.isAcyclic]
+  exact h_dag nodeId steps h_pos
 
 theorem cross_document_intersection (lattice : ConceptLattice)
     (p1 p2 : Projection) (id1 id2 targetId : String) (r1 r2 : EdgeRole)
@@ -76,6 +111,7 @@ theorem opaque_exclusion (lattice : ConceptLattice)
     (projId targetId : String) (proj : Projection) (role : EdgeRole)
     (h_opaque : proj.isOnlyOpaque) :
     UpwardEdge.mk (.projection projId proj) targetId role ∉ lattice.edges := by
-  simp_all [singular.Token.isOpaque, singular.Projection.isOnlyOpaque]; grind
+  intro h_mem
+  exact h_valid projId proj targetId role h_mem h_opaque
 
 end singular
