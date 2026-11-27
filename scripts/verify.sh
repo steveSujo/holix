@@ -14,7 +14,10 @@ echo "[Gate 2/5] Charon LLBC extraction..."
 (cd crates/singular-core-verified && charon cargo --preset=aeneas)
 
 echo "[Gate 3/5] Aeneas Lean 4 translation..."
-aeneas -backend lean -split-files -dest formal/SingularGenerated crates/singular-core-verified/singular_core_verified.llbc
+mkdir -p formal/SingularGenerated/SingularCoreVerified
+aeneas -backend lean -split-files -dest formal/SingularGenerated/SingularCoreVerified crates/singular-core-verified/singular_core_verified.llbc
+cp -f formal/SingularGenerated/SingularCoreVerified/FunsExternal_Template.lean formal/SingularGenerated/SingularCoreVerified/FunsExternal.lean
+printf 'import SingularCoreVerified.Types\nimport SingularCoreVerified.Funs\n' > formal/SingularGenerated/SingularCoreVerified.lean
 
 echo "[Gate 4/5] Lean 4 build and zero-sorry/admit audit..."
 (cd formal && lake build --wfail)

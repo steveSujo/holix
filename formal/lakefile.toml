@@ -1,6 +1,6 @@
 name = "SingularSpec"
-version = "0.2.0"
-defaultTargets = ["SingularSpec"]
+version = "0.3.0"
+defaultTargets = ["SingularSpec", "SingularCoreVerified"]
 
 [[require]]
 name = "aeneas"
@@ -10,7 +10,8 @@ path = "/home/stevesp/aeneas/backends/lean"
 name = "SingularSpec"
 
 [[lean_lib]]
-name = "SingularGenerated"
+name = "SingularCoreVerified"
+srcDir = "SingularGenerated"
 
 [[lean_lib]]
 name = "SingularProofs"

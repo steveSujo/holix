@@ -12,11 +12,28 @@
     clippy::integer_division,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_possible_wrap
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless
 )]
-#![allow(clippy::needless_range_loop, clippy::manual_swap)]
+#![allow(
+    clippy::needless_range_loop,
+    clippy::manual_swap,
+    clippy::while_let_loop,
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::manual_range_contains,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::question_mark
+)]
 
-/// Layer 1 workspace smoke check proving checked addition compiles under Aeneas constraints.
+pub mod codec;
+pub mod coords;
+pub mod lattice;
+pub mod retrieval;
+pub mod tokens;
+
+/// Checked `u32` span end helper for Layer 2 boundary smoke checks.
 pub fn checked_span_end(offset: u32, len: u32) -> Option<u32> {
     offset.checked_add(len)
 }
