@@ -2,6 +2,8 @@
 set -euo pipefail
 
 export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/home/stevesp/aeneas/bin:/home/stevesp/aeneas/charon/bin:$PATH"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/singular-target}"
+export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-2}"
 
 MODE="${1:-dev}"
 TARGET_CRATE="${TARGET_CRATE:-}"
