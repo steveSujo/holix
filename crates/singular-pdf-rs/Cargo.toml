@@ -1,0 +1,11 @@
+[package]
+name = "singular-pdf-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+singular-core-verified = { path = "../singular-core-verified" }
+
+[lints]
+workspace = true

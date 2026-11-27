@@ -1,0 +1,16 @@
+name = "SingularSpec"
+version = "0.1.0"
+defaultTargets = ["SingularSpec"]
+
+[[require]]
+name = "aeneas"
+path = "/home/stevesp/aeneas/backends/lean"
+
+[[lean_lib]]
+name = "SingularSpec"
+
+[[lean_lib]]
+name = "SingularGenerated"
+
+[[lean_lib]]
+name = "SingularProofs"

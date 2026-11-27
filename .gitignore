@@ -1,0 +1,11 @@
+# Build & formal caches
+/target/
+formal/.lake/
+formal/SingularGenerated/
+**/*.llbc
+
+# Gitignored rough docs (epic-skeleton / read-manifest)
+AGENTS.md
+ROADMAP.md
+CORE_ARCHITECTURE.md
+tasks/
