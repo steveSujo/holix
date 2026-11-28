@@ -100,3 +100,118 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
     let _ = BufReader::new(Cursor::new(b""));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn routes_discover_unfold_and_hydrate_across_mounted_repos() {
+    let base = std::env::temp_dir().join("singular_m8_3_federated_e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    let crate_a = base.join("crate-a");
+    let cli_b = base.join("cli-b");
+    let empty_mount = base.join("unindexed-mount");
+    std::fs::create_dir_all(crate_a.join("src")).unwrap();
+    std::fs::create_dir_all(cli_b.join("src")).unwrap();
+    std::fs::create_dir_all(&empty_mount).unwrap();
+
+    std::fs::write(
+        crate_a.join("src").join("lib.rs"),
+        "pub fn upstream_helper() -> u32 {\n    77\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cli_b.join("src").join("main.rs"),
+        "pub fn local_entry() -> u32 {\n    1\n}\n",
+    )
+    .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_singular");
+
+    // Ingest crate-a with relative path inside crate_a CWD to test cross-workspace relative hydration.
+    let status_a = Command::new(exe)
+        .current_dir(&crate_a)
+        .arg("ingest")
+        .arg(".")
+        .status()
+        .unwrap();
+    assert!(status_a.success());
+
+    // Ingest cli-b and mount crate-a (readonly) + unindexed-mount (to test graceful fanout skip).
+    let status_b = Command::new(exe)
+        .current_dir(&cli_b)
+        .arg("ingest")
+        .arg(".")
+        .status()
+        .unwrap();
+    assert!(status_b.success());
+
+    let mount_a = Command::new(exe)
+        .current_dir(&cli_b)
+        .args(["mount", "crate-a"])
+        .arg(&crate_a)
+        .status()
+        .unwrap();
+    assert!(mount_a.success());
+
+    let mount_empty = Command::new(exe)
+        .current_dir(&cli_b)
+        .args(["mount", "unindexed"])
+        .arg(&empty_mount)
+        .status()
+        .unwrap();
+    assert!(mount_empty.success());
+
+    let mut child = Command::new(exe)
+        .current_dir(&cli_b)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let requests = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"singular_annotate","arguments":{"author":"e2e","summary":"Upstream helper note","concept_node_id":1,"concept_rank":1,"concept_label":"UpstreamLink","evidence_proj_ids":[1]}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"singular_discover","arguments":{"include_mounts":true,"max_token_budget":512}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"singular_hydrate","arguments":{"ref":"singular://crate-a/src/lib.rs#upstream_helper"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"singular_discover","arguments":{"repo":"local","ref":"singular://crate-a/src/lib.rs#upstream_helper"}}}),
+    ];
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+
+    let stdout_str = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout_str.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout: {stdout_str}");
+
+    let discover: Value = serde_json::from_str(lines[1]).unwrap();
+    let d_payload: Value =
+        serde_json::from_str(discover["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = d_payload["projections"].as_array().unwrap();
+    assert!(projs.iter().any(|p| p["repo"] == "local"
+        && p["ref"].as_str().unwrap().starts_with("singular://local/")));
+    assert!(projs.iter().any(|p| p["repo"] == "crate-a"
+        && p["ref"].as_str().unwrap().starts_with("singular://crate-a/")));
+    assert_eq!(d_payload["concepts"][0]["label"], "UpstreamLink");
+    assert_eq!(d_payload["blackboard"][0]["summary"], "Upstream helper note");
+    assert_eq!(d_payload["skipped_mounts"][0], "unindexed");
+
+    let hydrate: Value = serde_json::from_str(lines[2]).unwrap();
+    let h_payload: Value =
+        serde_json::from_str(hydrate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(h_payload["repo"], "crate-a");
+    assert!(h_payload["text"].as_str().unwrap().contains("upstream_helper"));
+
+    let conflict: Value = serde_json::from_str(lines[3]).unwrap();
+    assert!(conflict["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("conflicting repo"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

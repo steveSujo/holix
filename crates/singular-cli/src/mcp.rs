@@ -1,4 +1,6 @@
-use std::io::{BufRead, Write};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -9,11 +11,22 @@ use singular_core_verified::lattice::{EdgeRole, NodeRefCore};
 use singular_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
 use singular_core_verified::tokens::TokenKind;
 use singular_rs::blackboard::{retrieve_context_filtered, BlackboardEntry};
-use singular_rs::hydrate::{hydrate_projection, DEFAULT_MAX_HYDRATE_BYTES};
+use singular_rs::hydrate::{hydrate_span_bounds, HydrateError, DEFAULT_MAX_HYDRATE_BYTES};
 use singular_rs::ingest::ingest_markdown_or_code;
 use singular_rs::lattice_index::{ConceptLatticeIndex, ConceptNode};
-use singular_rs::persist::{content_hash_64, load_snapshot, save_snapshot, IndexSnapshot};
+use singular_rs::persist::{
+    content_hash_64, load_snapshot, load_snapshot_readonly, save_snapshot, IndexSnapshot,
+    StreamingHash64,
+};
 use singular_rs::store::{AssetRecord, FoldedProjection, IndexStore};
+
+use crate::registry::{
+    global_registry_path, load_merged_mounts, local_mounts_path, normalize_mount_path,
+};
+use crate::uri::{
+    format_concept_ref, format_projection_ref, normalize_rel_path, parse_uri, resolve_uri,
+    ResolvedTarget, SingularUri,
+};
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -257,6 +270,152 @@ impl ServeCache {
     }
 }
 
+fn workspace_root_from_db(db_path: &Path) -> PathBuf {
+    if db_path.file_name().and_then(|s| s.to_str()) == Some("index.db") {
+        if let Some(dot_singular) = db_path.parent() {
+            if dot_singular.file_name().and_then(|s| s.to_str()) == Some(".singular") {
+                if let Some(root) = dot_singular.parent() {
+                    if !root.as_os_str().is_empty() {
+                        return root.to_path_buf();
+                    }
+                    return PathBuf::from(".");
+                }
+            }
+        }
+    }
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            return parent.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub(crate) struct RepoRuntime {
+    pub(crate) alias: String,
+    pub(crate) root: PathBuf,
+    pub(crate) db_path: PathBuf,
+    #[allow(dead_code)]
+    pub(crate) readonly: bool,
+    pub(crate) cache: ServeCache,
+}
+
+impl RepoRuntime {
+    fn ensure_loaded(&mut self) -> Result<(), String> {
+        if self.alias == "local" {
+            return self.cache.ensure_loaded(&self.db_path);
+        }
+        let current = db_stamp(&self.db_path);
+        if self.cache.loaded && self.cache.stamp.as_ref() == Some(&current) {
+            return Ok(());
+        }
+        if !self.db_path.exists() {
+            return Err(format!(
+                "mounted repo '{}' index not found at {}",
+                self.alias,
+                self.db_path.display()
+            ));
+        }
+        let snap = load_snapshot_readonly(&self.db_path).map_err(|e| format!("{e:?}"))?;
+        let (store, lattice, _, _) = snap.restore().map_err(|e| format!("{e:?}"))?;
+        self.cache.snap = snap;
+        self.cache.store = store;
+        self.cache.lattice = lattice;
+        self.cache.stamp = Some(current);
+        self.cache.loaded = true;
+        Ok(())
+    }
+}
+
+pub(crate) struct FederatedCache {
+    pub(crate) local: RepoRuntime,
+    pub(crate) mounts: BTreeMap<String, RepoRuntime>,
+    mounts_loaded: bool,
+    mount_stamp: DbStamp,
+}
+
+impl FederatedCache {
+    fn new(db_path: &Path) -> Self {
+        Self {
+            local: RepoRuntime {
+                alias: "local".to_string(),
+                root: workspace_root_from_db(db_path),
+                db_path: db_path.to_path_buf(),
+                readonly: false,
+                cache: ServeCache::default(),
+            },
+            mounts: BTreeMap::new(),
+            mounts_loaded: false,
+            mount_stamp: (None, None),
+        }
+    }
+
+    fn refresh_mounts(&mut self) -> Result<(), String> {
+        let global_path = global_registry_path();
+        let local_path = local_mounts_path(&self.local.root);
+        let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let current_stamp = (
+            global_path.as_deref().and_then(mtime),
+            mtime(&local_path),
+        );
+        if self.mounts_loaded && self.mount_stamp == current_stamp {
+            return Ok(());
+        }
+        let entries = load_merged_mounts(global_path.as_deref(), &local_path)?;
+        let mut next = BTreeMap::new();
+        for (alias, entry) in entries {
+            let db_path = entry.db_path();
+            let root = entry.root_path();
+            let runtime = match self.mounts.remove(&alias) {
+                Some(mut existing) if existing.db_path == db_path => {
+                    existing.root = root;
+                    existing.readonly = entry.readonly;
+                    existing
+                }
+                _ => RepoRuntime {
+                    alias: alias.clone(),
+                    root,
+                    db_path,
+                    readonly: entry.readonly,
+                    cache: ServeCache::default(),
+                },
+            };
+            next.insert(alias, runtime);
+        }
+        self.mounts = next;
+        self.mount_stamp = current_stamp;
+        self.mounts_loaded = true;
+        Ok(())
+    }
+}
+
+fn repo_relative_uri(repo_root: &Path, asset_uri: &str) -> String {
+    let norm_uri = asset_uri.replace('\\', "/");
+    let norm_root = normalize_mount_path(repo_root)
+        .unwrap_or_else(|_| repo_root.to_string_lossy().replace('\\', "/"));
+    let root_trimmed = norm_root.trim_end_matches('/');
+    let stripped = if !root_trimmed.is_empty() && norm_uri.starts_with(root_trimmed) {
+        let rest = &norm_uri[root_trimmed.len()..];
+        rest.strip_prefix('/').unwrap_or(rest)
+    } else {
+        norm_uri.as_str()
+    };
+    normalize_rel_path(stripped)
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let clean = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if clean.chars().count() <= max_chars {
+        return clean.to_string();
+    }
+    let prefix: String = clean.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{prefix}...")
+}
+
 fn coord_to_json(coord: Coordinate) -> Value {
     match coord {
         Coordinate::TextRange { start_char, end_char } => {
@@ -265,15 +424,33 @@ fn coord_to_json(coord: Coordinate) -> Value {
         Coordinate::BinarySpan { byte_offset, length } => {
             json!({ "kind": "binary_span", "byte_offset": byte_offset, "length": length })
         }
-        other => json!({ "debug": format!("{other:?}") }),
+        Coordinate::PdfRegion { page, bbox } => {
+            json!({ "kind": "pdf_region", "page": page, "x": bbox.x, "y": bbox.y, "width": bbox.width, "height": bbox.height })
+        }
+        Coordinate::MediaTimestamp { start_ms, end_ms } => {
+            json!({ "kind": "media_timestamp", "start_ms": start_ms, "end_ms": end_ms })
+        }
     }
 }
 
-fn projection_item_json(store: &IndexStore, p: &FoldedProjection, extra_unfolded: Option<Option<u32>>) -> Value {
-    let uri = store.asset(p.asset_id).map(|a| a.uri.as_str()).unwrap_or("");
+fn projection_item_json(
+    repo: &RepoRuntime,
+    p: &FoldedProjection,
+    extra_unfolded: Option<Option<u32>>,
+) -> Value {
+    let uri = repo
+        .cache
+        .store
+        .asset(p.asset_id)
+        .map(|a| a.uri.as_str())
+        .unwrap_or("");
+    let rel_uri = repo_relative_uri(&repo.root, uri);
+    let ref_uri = format_projection_ref(&repo.alias, &rel_uri, p.coord);
     let mut obj = json!({
         "proj_id": p.id,
         "asset_id": p.asset_id,
+        "repo": repo.alias,
+        "ref": ref_uri,
         "uri": uri,
         "coord": coord_to_json(p.coord),
         "label": p.label,
@@ -287,9 +464,209 @@ fn projection_item_json(store: &IndexStore, p: &FoldedProjection, extra_unfolded
     obj
 }
 
+fn resolve_asset_file_path(repo: &RepoRuntime, asset_uri: &str) -> PathBuf {
+    let p = Path::new(asset_uri);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let joined = repo.root.join(p);
+    if repo.alias != "local" || joined.exists() {
+        joined
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn hydrate_from_repo(
+    repo: &RepoRuntime,
+    proj_id: u32,
+    discovery_mode: bool,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let proj = repo
+        .cache
+        .store
+        .projection(proj_id)
+        .ok_or_else(|| "unknown proj_id".to_string())?;
+    let asset = repo
+        .cache
+        .store
+        .asset(proj.asset_id)
+        .ok_or_else(|| format!("{:?}", HydrateError::UnknownAsset))?;
+    let (offset, len) =
+        hydrate_span_bounds(proj.coord, asset.payload_len, discovery_mode, max_bytes)
+            .map_err(|e| format!("{e:?}"))?;
+    let file_path = resolve_asset_file_path(repo, &asset.uri);
+    let mut file = File::open(&file_path).map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    let actual_len = file
+        .metadata()
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?
+        .len();
+    if actual_len != asset.payload_len {
+        return Err(format!("{:?}", HydrateError::StaleFileLength));
+    }
+    if let Some(expected_hash) = repo.cache.snap.assets.get(&proj.asset_id).map(|(_, h)| *h) {
+        let mut hasher = StreamingHash64::default();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if hasher.finish() != expected_hash {
+            return Err(format!("{:?}", HydrateError::StaleContentHash));
+        }
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    let cap = usize::try_from(len).map_err(|_| format!("{:?}", HydrateError::SpanExceedsMaxBytes))?;
+    let mut out = Vec::with_capacity(cap);
+    file.take(len)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    Ok(out)
+}
+
+struct TargetSelection {
+    repo_arg: Option<String>,
+    include_mounts: bool,
+    parsed_ref: Option<SingularUri>,
+}
+
+fn parse_target_selection(args: &Value) -> Result<TargetSelection, String> {
+    let repo_arg = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let include_mounts = args
+        .get("include_mounts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parsed_ref = match args.get("ref").and_then(Value::as_str) {
+        Some(raw) => Some(parse_uri(raw)?),
+        None => None,
+    };
+    if let (Some(r), Some(u)) = (&repo_arg, &parsed_ref) {
+        if r != &u.repo {
+            return Err(format!(
+                "conflicting repo '{}' and ref repo '{}'",
+                r, u.repo
+            ));
+        }
+    }
+    Ok(TargetSelection {
+        repo_arg,
+        include_mounts,
+        parsed_ref,
+    })
+}
+
+fn collect_target_aliases(
+    fed: &FederatedCache,
+    sel: &TargetSelection,
+) -> Result<(Vec<String>, bool), String> {
+    if let Some(uri) = &sel.parsed_ref {
+        return Ok((vec![uri.repo.clone()], true));
+    }
+    if let Some(repo) = &sel.repo_arg {
+        return Ok((vec![repo.clone()], true));
+    }
+    if sel.include_mounts {
+        let mut list = vec!["local".to_string()];
+        list.extend(fed.mounts.keys().cloned());
+        return Ok((list, false));
+    }
+    Ok((vec!["local".to_string()], true))
+}
+
+fn repo_mut<'a>(fed: &'a mut FederatedCache, alias: &str) -> Result<&'a mut RepoRuntime, String> {
+    if alias == "local" {
+        Ok(&mut fed.local)
+    } else {
+        fed.mounts
+            .get_mut(alias)
+            .ok_or_else(|| format!("unknown mounted repo '{alias}'"))
+    }
+}
+
+fn collect_concepts_and_blackboard(
+    repo: &RepoRuntime,
+    query: Option<&str>,
+    asset_id: Option<u64>,
+    concepts_out: &mut Vec<Value>,
+    blackboard_out: &mut Vec<Value>,
+) {
+    const MAX_NOTES: usize = 5;
+    let q_lower = query.map(str::to_ascii_lowercase);
+    for (node, gist) in repo.cache.snap.concept_nodes.values() {
+        if concepts_out.len() >= MAX_NOTES {
+            break;
+        }
+        let matches = match &q_lower {
+            Some(q) => {
+                node.label.to_ascii_lowercase().contains(q)
+                    || gist.to_ascii_lowercase().contains(q)
+            }
+            None => true,
+        };
+        if matches {
+            concepts_out.push(json!({
+                "node_id": node.node_id,
+                "rank": node.rank,
+                "label": node.label,
+                "gist": truncate_summary(gist, 120),
+                "repo": repo.alias,
+                "ref": format_concept_ref(&repo.alias, &node.label),
+            }));
+        }
+    }
+    for entry in &repo.cache.snap.blackboard {
+        if blackboard_out.len() >= MAX_NOTES {
+            break;
+        }
+        if let Some(aid) = asset_id {
+            if entry.asset_id != Some(aid) {
+                continue;
+            }
+        }
+        let matches = match &q_lower {
+            Some(q) => {
+                entry.summary.to_ascii_lowercase().contains(q)
+                    || entry.author.to_ascii_lowercase().contains(q)
+            }
+            None => true,
+        };
+        if matches {
+            blackboard_out.push(json!({
+                "author": entry.author,
+                "summary": truncate_summary(&entry.summary, 120),
+                "asset_id": entry.asset_id,
+                "repo": repo.alias,
+            }));
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn handle_tool_call(
     db_path: &Path,
     cache: &mut ServeCache,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let mut fed = FederatedCache::new(db_path);
+    fed.local.cache = std::mem::take(cache);
+    let res = handle_federated_tool_call(&mut fed, name, args);
+    *cache = std::mem::take(&mut fed.local.cache);
+    res
+}
+
+pub(crate) fn handle_federated_tool_call(
+    fed: &mut FederatedCache,
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -299,15 +676,17 @@ pub(crate) fn handle_tool_call(
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing path".to_string())?;
-            cache.ensure_loaded(db_path)?;
-            let (ingested, skipped) = ingest_path_into_snapshot(&mut cache.snap, Path::new(target))?;
-            save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
-            cache.refresh_after_save(db_path)?;
+            fed.local.ensure_loaded()?;
+            let db_path = fed.local.db_path.clone();
+            let (ingested, skipped) =
+                ingest_path_into_snapshot(&mut fed.local.cache.snap, Path::new(target))?;
+            save_snapshot(&db_path, &fed.local.cache.snap).map_err(|e| format!("{e:?}"))?;
+            fed.local.cache.refresh_after_save(&db_path)?;
             Ok(json!({
                 "ingested": ingested,
                 "skipped": skipped,
-                "assets": cache.snap.assets.len(),
-                "projections": cache.snap.projections.len(),
+                "assets": fed.local.cache.snap.assets.len(),
+                "projections": fed.local.cache.snap.projections.len(),
             }))
         }
         "singular_discover" => {
@@ -318,37 +697,116 @@ pub(crate) fn handle_tool_call(
                 .unwrap_or(512);
             let asset_id = args.get("asset_id").and_then(Value::as_u64);
             let query = args.get("query").and_then(Value::as_str);
-            cache.ensure_loaded(db_path)?;
-            crate::sync::sync_dirty_assets(cache, db_path, Duration::from_millis(500))?;
-            let bundle = retrieve_context_filtered(
-                &cache.store,
-                RetrievalQueryCore {
-                    filter: MetadataFilterCore {
-                        required_asset_id: asset_id,
-                        required_modality: None,
-                        required_extractor: None,
-                    },
-                    requested_depth: 1,
-                    max_token_budget: budget,
-                    discovery_mode: true,
-                },
-                64,
-                query,
-            )
-            .ok_or_else(|| "budget packing failed".to_string())?;
-            let intersections = cache.lattice.find_cross_document_intersections(&cache.store);
-            let items: Vec<Value> = bundle
-                .projections
-                .iter()
-                .map(|p| projection_item_json(&cache.store, p, None))
-                .collect();
-            Ok(json!({
-                "raw_hydration_allowed": bundle.raw_hydration_allowed,
-                "selected_count": bundle.summary.selected_count,
-                "total_tokens": bundle.summary.total_tokens,
+            let sel = parse_target_selection(args)?;
+            fed.refresh_mounts()?;
+            let (aliases, strict) = collect_target_aliases(fed, &sel)?;
+
+            let mut items = Vec::new();
+            let mut intersections = Vec::new();
+            let mut concepts = Vec::new();
+            let mut blackboard = Vec::new();
+            let mut skipped_mounts = Vec::new();
+            let mut total_tokens: u32 = 0;
+
+            for alias in aliases {
+                let repo = repo_mut(fed, &alias)?;
+                if let Err(err) = repo.ensure_loaded() {
+                    if !strict && !repo.db_path.exists() {
+                        skipped_mounts.push(alias);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if repo.alias == "local" {
+                    let db_path = repo.db_path.clone();
+                    crate::sync::sync_dirty_assets(
+                        &mut repo.cache,
+                        &db_path,
+                        Duration::from_millis(500),
+                    )?;
+                }
+
+                let mut effective_asset_id = asset_id;
+                let mut concept_query: Option<String> = None;
+                if let Some(uri) = &sel.parsed_ref {
+                    match resolve_uri(uri, &repo.cache.store, &repo.cache.snap, None)? {
+                        ResolvedTarget::Projection {
+                            proj_id,
+                            asset_id: resolved_aid,
+                            ..
+                        } => {
+                            if let Some(p) = repo.cache.store.projection(proj_id) {
+                                let p_toks = p.unfolded_tokens(1).unwrap_or(0);
+                                if total_tokens.saturating_add(p_toks) <= budget {
+                                    total_tokens = total_tokens.saturating_add(p_toks);
+                                    items.push(projection_item_json(repo, p, None));
+                                }
+                            }
+                            effective_asset_id = Some(resolved_aid);
+                            collect_concepts_and_blackboard(
+                                repo,
+                                query,
+                                effective_asset_id,
+                                &mut concepts,
+                                &mut blackboard,
+                            );
+                            continue;
+                        }
+                        ResolvedTarget::Concept { label, .. } => {
+                            concept_query = Some(label);
+                        }
+                    }
+                }
+                let effective_query = concept_query.as_deref().or(query);
+
+                let remaining = budget.saturating_sub(total_tokens);
+                if remaining > 0 {
+                    let bundle = retrieve_context_filtered(
+                        &repo.cache.store,
+                        RetrievalQueryCore {
+                            filter: MetadataFilterCore {
+                                required_asset_id: effective_asset_id,
+                                required_modality: None,
+                                required_extractor: None,
+                            },
+                            requested_depth: 1,
+                            max_token_budget: remaining,
+                            discovery_mode: true,
+                        },
+                        64,
+                        effective_query,
+                    )
+                    .ok_or_else(|| "budget packing failed".to_string())?;
+                    total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
+                    for p in &bundle.projections {
+                        items.push(projection_item_json(repo, p, None));
+                    }
+                }
+                intersections.extend(repo.cache.lattice.find_cross_document_intersections(&repo.cache.store));
+                collect_concepts_and_blackboard(
+                    repo,
+                    effective_query,
+                    effective_asset_id,
+                    &mut concepts,
+                    &mut blackboard,
+                );
+            }
+
+            let mut out = json!({
+                "raw_hydration_allowed": false,
+                "selected_count": items.len(),
+                "total_tokens": total_tokens,
                 "projections": items,
+                "concepts": concepts,
+                "blackboard": blackboard,
                 "cross_document_intersections": intersections,
-            }))
+            });
+            if !skipped_mounts.is_empty() {
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("skipped_mounts".to_string(), json!(skipped_mounts));
+                }
+            }
+            Ok(out)
         }
         "singular_unfold" => {
             let depth = args
@@ -362,41 +820,101 @@ pub(crate) fn handle_tool_call(
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(1024);
             let query = args.get("query").and_then(Value::as_str);
-            cache.ensure_loaded(db_path)?;
-            crate::sync::sync_dirty_assets(cache, db_path, Duration::from_millis(500))?;
-            let bundle = retrieve_context_filtered(
-                &cache.store,
-                RetrievalQueryCore {
-                    filter: MetadataFilterCore {
-                        required_asset_id: args.get("asset_id").and_then(Value::as_u64),
-                        required_modality: None,
-                        required_extractor: None,
-                    },
-                    requested_depth: depth,
-                    max_token_budget: budget,
-                    discovery_mode: true,
-                },
-                64,
-                query,
-            )
-            .ok_or_else(|| "unfold budget failed".to_string())?;
-            let items: Vec<Value> = bundle
-                .projections
-                .iter()
-                .map(|p| projection_item_json(&cache.store, p, Some(p.unfolded_tokens(depth as usize))))
-                .collect();
-            Ok(json!({
-                "selected_count": bundle.summary.selected_count,
-                "total_tokens": bundle.summary.total_tokens,
+            let asset_id = args.get("asset_id").and_then(Value::as_u64);
+            let sel = parse_target_selection(args)?;
+            fed.refresh_mounts()?;
+            let (aliases, strict) = collect_target_aliases(fed, &sel)?;
+
+            let mut items = Vec::new();
+            let mut skipped_mounts = Vec::new();
+            let mut total_tokens: u32 = 0;
+
+            for alias in aliases {
+                let repo = repo_mut(fed, &alias)?;
+                if let Err(err) = repo.ensure_loaded() {
+                    if !strict && !repo.db_path.exists() {
+                        skipped_mounts.push(alias);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if repo.alias == "local" {
+                    let db_path = repo.db_path.clone();
+                    crate::sync::sync_dirty_assets(
+                        &mut repo.cache,
+                        &db_path,
+                        Duration::from_millis(500),
+                    )?;
+                }
+
+                let effective_asset_id = asset_id;
+                let mut concept_query: Option<String> = None;
+                if let Some(uri) = &sel.parsed_ref {
+                    match resolve_uri(uri, &repo.cache.store, &repo.cache.snap, None)? {
+                        ResolvedTarget::Projection { proj_id, .. } => {
+                            if let Some(p) = repo.cache.store.projection(proj_id) {
+                                let p_toks = p.unfolded_tokens(depth as usize).unwrap_or(0);
+                                if total_tokens.saturating_add(p_toks) <= budget {
+                                    total_tokens = total_tokens.saturating_add(p_toks);
+                                    items.push(projection_item_json(
+                                        repo,
+                                        p,
+                                        Some(p.unfolded_tokens(depth as usize)),
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        ResolvedTarget::Concept { label, .. } => {
+                            concept_query = Some(label);
+                        }
+                    }
+                }
+                let effective_query = concept_query.as_deref().or(query);
+
+                let remaining = budget.saturating_sub(total_tokens);
+                if remaining > 0 {
+                    let bundle = retrieve_context_filtered(
+                        &repo.cache.store,
+                        RetrievalQueryCore {
+                            filter: MetadataFilterCore {
+                                required_asset_id: effective_asset_id,
+                                required_modality: None,
+                                required_extractor: None,
+                            },
+                            requested_depth: depth,
+                            max_token_budget: remaining,
+                            discovery_mode: true,
+                        },
+                        64,
+                        effective_query,
+                    )
+                    .ok_or_else(|| "unfold budget failed".to_string())?;
+                    total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
+                    for p in &bundle.projections {
+                        items.push(projection_item_json(
+                            repo,
+                            p,
+                            Some(p.unfolded_tokens(depth as usize)),
+                        ));
+                    }
+                }
+            }
+
+            let mut out = json!({
+                "selected_count": items.len(),
+                "total_tokens": total_tokens,
                 "projections": items,
-            }))
+            });
+            if !skipped_mounts.is_empty() {
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("skipped_mounts".to_string(), json!(skipped_mounts));
+                }
+            }
+            Ok(out)
         }
         "singular_hydrate" => {
-            let proj_id = args
-                .get("proj_id")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| "missing proj_id".to_string())?;
+            let sel = parse_target_selection(args)?;
             let discovery_mode = args
                 .get("discovery_mode")
                 .and_then(Value::as_bool)
@@ -405,31 +923,97 @@ pub(crate) fn handle_tool_call(
                 .get("max_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_MAX_HYDRATE_BYTES);
-            cache.ensure_loaded(db_path)?;
-            let target_asset_id = cache
+            fed.refresh_mounts()?;
+
+            if let Some(uri) = &sel.parsed_ref {
+                let repo = repo_mut(fed, &uri.repo)?;
+                repo.ensure_loaded()?;
+                let resolved = resolve_uri(uri, &repo.cache.store, &repo.cache.snap, None)?;
+                let (mut proj_id, asset_id, mut stale_anchor) = match resolved {
+                    ResolvedTarget::Projection {
+                        proj_id,
+                        asset_id,
+                        stale_anchor,
+                    } => (proj_id, asset_id, stale_anchor),
+                    ResolvedTarget::Concept { label, .. } => {
+                        return Err(format!(
+                            "cannot hydrate concept URI '@concept/{label}'; pass a file or span ref"
+                        ));
+                    }
+                };
+                let mut reindexed = false;
+                if repo.alias == "local" {
+                    let db_path = repo.db_path.clone();
+                    if crate::sync::sync_single_asset(&mut repo.cache, &db_path, asset_id)? {
+                        reindexed = true;
+                        let fallback_lbl = repo
+                            .cache
+                            .store
+                            .projection(proj_id)
+                            .map(|p| p.label.clone());
+                        match resolve_uri(
+                            uri,
+                            &repo.cache.store,
+                            &repo.cache.snap,
+                            fallback_lbl.as_deref(),
+                        )? {
+                            ResolvedTarget::Projection {
+                                proj_id: new_pid,
+                                stale_anchor: new_stale,
+                                ..
+                            } => {
+                                proj_id = new_pid;
+                                stale_anchor = new_stale;
+                            }
+                            ResolvedTarget::Concept { .. } => {}
+                        }
+                    }
+                }
+                let bytes = hydrate_from_repo(repo, proj_id, discovery_mode, max_bytes)?;
+                return Ok(json!({
+                    "proj_id": proj_id,
+                    "repo": repo.alias,
+                    "ref": uri.to_string(),
+                    "reindexed": reindexed,
+                    "stale_anchor": stale_anchor,
+                    "byte_len": bytes.len(),
+                    "text": String::from_utf8_lossy(&bytes),
+                }));
+            }
+
+            let proj_id = args
+                .get("proj_id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| "missing proj_id or ref".to_string())?;
+            let alias = sel.repo_arg.as_deref().unwrap_or("local");
+            let repo = repo_mut(fed, alias)?;
+            repo.ensure_loaded()?;
+            let target_asset_id = repo
+                .cache
                 .store
                 .projection(proj_id)
                 .map(|p| p.asset_id)
                 .ok_or_else(|| "unknown proj_id".to_string())?;
-            if crate::sync::sync_single_asset(cache, db_path, target_asset_id)? {
-                return Err(format!(
-                    "StaleProjectionReindexed: asset {target_asset_id} changed on disk and was re-indexed; re-run singular_discover"
-                ));
+            if repo.alias == "local" {
+                let db_path = repo.db_path.clone();
+                if crate::sync::sync_single_asset(&mut repo.cache, &db_path, target_asset_id)? {
+                    return Err(format!(
+                        "StaleProjectionReindexed: asset {target_asset_id} changed on disk and was re-indexed; re-run singular_discover"
+                    ));
+                }
             }
-            let proj = cache
-                .store
-                .projection(proj_id)
-                .ok_or_else(|| "unknown proj_id".to_string())?;
-            let expected_hash = cache.snap.assets.get(&proj.asset_id).map(|(_, h)| *h);
-            let bytes = hydrate_projection(&cache.store, proj_id, discovery_mode, max_bytes, expected_hash)
-                .map_err(|e| format!("{e:?}"))?;
+            let bytes = hydrate_from_repo(repo, proj_id, discovery_mode, max_bytes)?;
             Ok(json!({
                 "proj_id": proj_id,
+                "repo": repo.alias,
                 "byte_len": bytes.len(),
                 "text": String::from_utf8_lossy(&bytes),
             }))
         }
         "singular_annotate" => {
+            let db_path = fed.local.db_path.clone();
+            let cache = &mut fed.local.cache;
             let author = args
                 .get("author")
                 .and_then(Value::as_str)
@@ -455,7 +1039,7 @@ pub(crate) fn handle_tool_call(
                 })
                 .unwrap_or_default();
 
-            cache.ensure_loaded(db_path)?;
+            cache.ensure_loaded(&db_path)?;
             if let Some(cid) = concept_node_id {
                 let rank = args
                     .get("concept_rank")
@@ -504,8 +1088,8 @@ pub(crate) fn handle_tool_call(
                 summary,
                 evidence_proj_ids,
             });
-            save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
-            cache.refresh_after_save(db_path)?;
+            save_snapshot(&db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+            cache.refresh_after_save(&db_path)?;
             Ok(json!({
                 "blackboard_len": cache.snap.blackboard.len(),
                 "edges_len": cache.snap.edges.len(),
@@ -537,7 +1121,10 @@ fn tools_list_json() -> Value {
                     "properties": {
                         "query": { "type": "string", "description": "Optional case-insensitive substring filter over asset URI and projection label" },
                         "max_token_budget": { "type": "integer", "minimum": 1, "description": "Maximum token budget for packed Fold Layer 1 results (default 512)" },
-                        "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" }
+                        "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
+                        "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
+                        "include_mounts": { "type": "boolean", "description": "When true, search 'local' and all mounted repositories within max_token_budget" },
+                        "ref": { "type": "string", "description": "Optional singular:// URI reference to route and filter" }
                     },
                     "required": []
                 }
@@ -551,7 +1138,10 @@ fn tools_list_json() -> Value {
                         "requested_depth": { "type": "integer", "minimum": 1, "description": "Number of folded token layers to unfold (default 2)" },
                         "max_token_budget": { "type": "integer", "minimum": 1, "description": "Maximum token budget across unfolded results (default 1024)" },
                         "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
-                        "query": { "type": "string", "description": "Optional case-insensitive substring filter over asset URI and projection label" }
+                        "query": { "type": "string", "description": "Optional case-insensitive substring filter over asset URI and projection label" },
+                        "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
+                        "include_mounts": { "type": "boolean", "description": "When true, unfold across 'local' and all mounted repositories within max_token_budget" },
+                        "ref": { "type": "string", "description": "Optional singular:// URI reference to route and unfold" }
                     },
                     "required": []
                 }
@@ -562,11 +1152,13 @@ fn tools_list_json() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "proj_id": { "type": "integer", "minimum": 1, "description": "1-based projection ID to hydrate" },
+                        "proj_id": { "type": "integer", "minimum": 1, "description": "1-based projection ID to hydrate (optional when ref is provided)" },
+                        "ref": { "type": "string", "description": "Portable singular://<repo>/<rel-path>#<anchor> reference (self-heals on local edits)" },
+                        "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "discovery_mode": { "type": "boolean", "description": "When true, fails closed with DiscoveryModeBlocked (default false)" },
                         "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum byte cap for disk read" }
                     },
-                    "required": ["proj_id"]
+                    "required": []
                 }
             },
             {
@@ -601,7 +1193,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
-    let mut cache = ServeCache::default();
+    let mut fed = FederatedCache::new(db_path);
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
@@ -640,7 +1232,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let tool_args = req.params.get("arguments").unwrap_or(&Value::Null);
-                match handle_tool_call(db_path, &mut cache, tool_name, tool_args) {
+                match handle_federated_tool_call(&mut fed, tool_name, tool_args) {
                     Ok(val) => ok_resp(
                         id,
                         json!({
