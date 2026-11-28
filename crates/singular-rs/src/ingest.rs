@@ -33,6 +33,28 @@ fn estimate_text_tokens(byte_len: usize) -> u32 {
     u32::try_from(approx).unwrap_or(u32::MAX)
 }
 
+/// Normalizes a slice preview into a single-line label capped at 120 characters.
+pub fn make_projection_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        let mapped = if ch.is_whitespace() { ' ' } else { ch };
+        if mapped == ' ' {
+            if prev_ws {
+                continue;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+        }
+        if out.chars().count() >= 120 {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
 /// Ingests Markdown or source code into `store` by splitting non-empty paragraphs into `TextRange` projections.
 pub fn ingest_markdown_or_code(
     store: &mut IndexStore,
@@ -73,6 +95,7 @@ pub fn ingest_markdown_or_code(
                 },
                 layer_tokens: vec![estimate_text_tokens(line_len)],
                 kinds: vec![TokenKind::Semantic],
+                label: make_projection_label(text.get(start..idx).unwrap_or("")),
             })?;
             ids.push(proj_id);
             start = idx + 1;
@@ -95,6 +118,7 @@ pub fn ingest_markdown_or_code(
             },
             layer_tokens: vec![estimate_text_tokens(bytes.len() - start)],
             kinds: vec![TokenKind::Semantic],
+            label: make_projection_label(text.get(start..).unwrap_or("")),
         })?;
         ids.push(proj_id);
     }
@@ -145,6 +169,7 @@ where
             coord: region.coord,
             layer_tokens,
             kinds: vec![region.token_kind],
+            label: make_projection_label(&format!("pdf:{:?}", region.coord)),
         })?;
         ids.push(proj_id);
     }
@@ -229,6 +254,7 @@ pub fn ingest_tree_sitter_ast(
                 },
                 layer_tokens: vec![estimate_text_tokens(end - start)],
                 kinds: vec![TokenKind::Semantic],
+                label: make_projection_label(text.get(start..end).unwrap_or(child.kind())),
             })?;
             ids.push(proj_id);
         }

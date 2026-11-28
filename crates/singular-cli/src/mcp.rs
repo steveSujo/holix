@@ -1,5 +1,6 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -7,12 +8,12 @@ use singular_core_verified::coords::{Coordinate, Modality};
 use singular_core_verified::lattice::{EdgeRole, NodeRefCore};
 use singular_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
 use singular_core_verified::tokens::TokenKind;
-use singular_rs::blackboard::{retrieve_context, BlackboardEntry};
+use singular_rs::blackboard::{retrieve_context_filtered, BlackboardEntry};
 use singular_rs::hydrate::{hydrate_projection, DEFAULT_MAX_HYDRATE_BYTES};
 use singular_rs::ingest::ingest_markdown_or_code;
-use singular_rs::lattice_index::ConceptNode;
+use singular_rs::lattice_index::{ConceptLatticeIndex, ConceptNode};
 use singular_rs::persist::{content_hash_64, load_snapshot, save_snapshot, IndexSnapshot};
-use singular_rs::store::{AssetRecord, FoldedProjection};
+use singular_rs::store::{AssetRecord, FoldedProjection, IndexStore};
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -154,6 +155,11 @@ pub fn ingest_path_into_snapshot(snap: &mut IndexSnapshot, target: &Path) -> Res
                     },
                     layer_tokens: vec![16],
                     kinds: vec![kind],
+                    label: format!(
+                        "pdf:{} ({} bytes)",
+                        file_path.file_name().and_then(|n| n.to_str()).unwrap_or("doc.pdf"),
+                        bytes.len()
+                    ),
                 })
                 .map_err(|e| format!("{e:?}"))?;
             vec![proj_id]
@@ -193,17 +199,101 @@ fn load_or_default(db_path: &Path) -> Result<IndexSnapshot, String> {
     }
 }
 
-fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, String> {
+type DbStamp = (Option<SystemTime>, Option<SystemTime>);
+
+#[derive(Default)]
+struct ServeCache {
+    loaded: bool,
+    stamp: Option<DbStamp>,
+    snap: IndexSnapshot,
+    store: IndexStore,
+    lattice: ConceptLatticeIndex,
+}
+
+fn db_stamp(db_path: &Path) -> DbStamp {
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    (mtime(db_path), mtime(&wal_path))
+}
+
+impl ServeCache {
+    fn ensure_loaded(&mut self, db_path: &Path) -> Result<(), String> {
+        let current = db_stamp(db_path);
+        if self.loaded && self.stamp.as_ref() == Some(&current) {
+            return Ok(());
+        }
+        let snap = load_or_default(db_path)?;
+        let (store, lattice, _, _) = snap.restore().map_err(|e| format!("{e:?}"))?;
+        self.snap = snap;
+        self.store = store;
+        self.lattice = lattice;
+        self.stamp = Some(current);
+        self.loaded = true;
+        Ok(())
+    }
+
+    fn refresh_after_save(&mut self, db_path: &Path) -> Result<(), String> {
+        let (store, lattice, _, _) = self.snap.restore().map_err(|e| format!("{e:?}"))?;
+        self.store = store;
+        self.lattice = lattice;
+        self.stamp = Some(db_stamp(db_path));
+        self.loaded = true;
+        Ok(())
+    }
+}
+
+fn coord_to_json(coord: Coordinate) -> Value {
+    match coord {
+        Coordinate::TextRange { start_char, end_char } => {
+            json!({ "kind": "text_range", "start_char": start_char, "end_char": end_char })
+        }
+        Coordinate::BinarySpan { byte_offset, length } => {
+            json!({ "kind": "binary_span", "byte_offset": byte_offset, "length": length })
+        }
+        other => json!({ "debug": format!("{other:?}") }),
+    }
+}
+
+fn projection_item_json(store: &IndexStore, p: &FoldedProjection, extra_unfolded: Option<Option<u32>>) -> Value {
+    let uri = store.asset(p.asset_id).map(|a| a.uri.as_str()).unwrap_or("");
+    let mut obj = json!({
+        "proj_id": p.id,
+        "asset_id": p.asset_id,
+        "uri": uri,
+        "coord": coord_to_json(p.coord),
+        "label": p.label,
+        "layers": p.layer_tokens,
+    });
+    if let Some(unfolded) = extra_unfolded {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("unfolded_tokens".to_string(), json!(unfolded));
+        }
+    }
+    obj
+}
+
+fn handle_tool_call(
+    db_path: &Path,
+    cache: &mut ServeCache,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
     match name {
         "singular_ingest" => {
             let target = args
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing path".to_string())?;
-            let mut snap = load_or_default(db_path)?;
-            let (ingested, skipped) = ingest_path_into_snapshot(&mut snap, Path::new(target))?;
-            save_snapshot(db_path, &snap).map_err(|e| format!("{e:?}"))?;
-            Ok(json!({ "ingested": ingested, "skipped": skipped, "assets": snap.assets.len(), "projections": snap.projections.len() }))
+            cache.ensure_loaded(db_path)?;
+            let (ingested, skipped) = ingest_path_into_snapshot(&mut cache.snap, Path::new(target))?;
+            save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+            cache.refresh_after_save(db_path)?;
+            Ok(json!({
+                "ingested": ingested,
+                "skipped": skipped,
+                "assets": cache.snap.assets.len(),
+                "projections": cache.snap.projections.len(),
+            }))
         }
         "singular_discover" => {
             let budget = args
@@ -212,10 +302,10 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(512);
             let asset_id = args.get("asset_id").and_then(Value::as_u64);
-            let snap = load_or_default(db_path)?;
-            let (store, lattice, _, _) = snap.restore().map_err(|e| format!("{e:?}"))?;
-            let bundle = retrieve_context(
-                &store,
+            let query = args.get("query").and_then(Value::as_str);
+            cache.ensure_loaded(db_path)?;
+            let bundle = retrieve_context_filtered(
+                &cache.store,
                 RetrievalQueryCore {
                     filter: MetadataFilterCore {
                         required_asset_id: asset_id,
@@ -227,13 +317,14 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                     discovery_mode: true,
                 },
                 64,
+                query,
             )
             .ok_or_else(|| "budget packing failed".to_string())?;
-            let intersections = lattice.find_cross_document_intersections(&store);
+            let intersections = cache.lattice.find_cross_document_intersections(&cache.store);
             let items: Vec<Value> = bundle
                 .projections
                 .iter()
-                .map(|p| json!({ "proj_id": p.id, "asset_id": p.asset_id, "layers": p.layer_tokens }))
+                .map(|p| projection_item_json(&cache.store, p, None))
                 .collect();
             Ok(json!({
                 "raw_hydration_allowed": bundle.raw_hydration_allowed,
@@ -254,10 +345,10 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(1024);
-            let snap = load_or_default(db_path)?;
-            let (store, _, _, _) = snap.restore().map_err(|e| format!("{e:?}"))?;
-            let bundle = retrieve_context(
-                &store,
+            let query = args.get("query").and_then(Value::as_str);
+            cache.ensure_loaded(db_path)?;
+            let bundle = retrieve_context_filtered(
+                &cache.store,
                 RetrievalQueryCore {
                     filter: MetadataFilterCore {
                         required_asset_id: args.get("asset_id").and_then(Value::as_u64),
@@ -269,12 +360,13 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                     discovery_mode: true,
                 },
                 64,
+                query,
             )
             .ok_or_else(|| "unfold budget failed".to_string())?;
             let items: Vec<Value> = bundle
                 .projections
                 .iter()
-                .map(|p| json!({ "proj_id": p.id, "asset_id": p.asset_id, "unfolded_tokens": p.unfolded_tokens(depth as usize) }))
+                .map(|p| projection_item_json(&cache.store, p, Some(p.unfolded_tokens(depth as usize))))
                 .collect();
             Ok(json!({
                 "selected_count": bundle.summary.selected_count,
@@ -288,17 +380,21 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| "missing proj_id".to_string())?;
+            let discovery_mode = args
+                .get("discovery_mode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let max_bytes = args
                 .get("max_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_MAX_HYDRATE_BYTES);
-            let snap = load_or_default(db_path)?;
-            let (store, _, _, _) = snap.restore().map_err(|e| format!("{e:?}"))?;
-            let proj = store
+            cache.ensure_loaded(db_path)?;
+            let proj = cache
+                .store
                 .projection(proj_id)
                 .ok_or_else(|| "unknown proj_id".to_string())?;
-            let expected_hash = snap.assets.get(&proj.asset_id).map(|(_, h)| *h);
-            let bytes = hydrate_projection(&store, proj_id, false, max_bytes, expected_hash)
+            let expected_hash = cache.snap.assets.get(&proj.asset_id).map(|(_, h)| *h);
+            let bytes = hydrate_projection(&cache.store, proj_id, discovery_mode, max_bytes, expected_hash)
                 .map_err(|e| format!("{e:?}"))?;
             Ok(json!({
                 "proj_id": proj_id,
@@ -332,7 +428,7 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                 })
                 .unwrap_or_default();
 
-            let mut snap = load_or_default(db_path)?;
+            cache.ensure_loaded(db_path)?;
             if let Some(cid) = concept_node_id {
                 let rank = args
                     .get("concept_rank")
@@ -349,7 +445,7 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                     .and_then(Value::as_str)
                     .unwrap_or(&summary)
                     .to_string();
-                snap.concept_nodes.entry(cid).or_insert((
+                cache.snap.concept_nodes.entry(cid).or_insert((
                     ConceptNode {
                         node_id: cid,
                         rank,
@@ -358,12 +454,13 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                     gist,
                 ));
                 for &pid in &evidence_proj_ids {
-                    let is_opaque = snap
+                    let is_opaque = cache
+                        .snap
                         .projections
                         .get(&pid)
                         .map(|p| p.is_only_opaque())
                         .unwrap_or(true);
-                    snap.edges.push((
+                    cache.snap.edges.push((
                         NodeRefCore::Projection {
                             proj_id: pid,
                             is_only_opaque: is_opaque,
@@ -373,19 +470,102 @@ fn handle_tool_call(db_path: &Path, name: &str, args: &Value) -> Result<Value, S
                     ));
                 }
             }
-            snap.blackboard.push(BlackboardEntry {
+            cache.snap.blackboard.push(BlackboardEntry {
                 author,
                 concept_node_id,
                 asset_id,
                 summary,
                 evidence_proj_ids,
             });
-            snap.restore().map_err(|e| format!("{e:?}"))?;
-            save_snapshot(db_path, &snap).map_err(|e| format!("{e:?}"))?;
-            Ok(json!({ "blackboard_len": snap.blackboard.len(), "edges_len": snap.edges.len() }))
+            save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+            cache.refresh_after_save(db_path)?;
+            Ok(json!({
+                "blackboard_len": cache.snap.blackboard.len(),
+                "edges_len": cache.snap.edges.len(),
+            }))
         }
         _ => Err(format!("unknown tool: {name}")),
     }
+}
+
+fn tools_list_json() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "singular_ingest",
+                "description": "Ingest a file or directory into .singular/index.db",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File or directory path to ingest" }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "singular_discover",
+                "description": "Context-lean discovery over Fold Layer 1 without raw hydration",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional case-insensitive substring filter over asset URI and projection label" },
+                        "max_token_budget": { "type": "integer", "minimum": 1, "description": "Maximum token budget for packed Fold Layer 1 results (default 512)" },
+                        "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" }
+                    },
+                    "required": []
+                }
+            },
+            {
+                "name": "singular_unfold",
+                "description": "Unfold deeper token layers within max_token_budget",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "requested_depth": { "type": "integer", "minimum": 1, "description": "Number of folded token layers to unfold (default 2)" },
+                        "max_token_budget": { "type": "integer", "minimum": 1, "description": "Maximum token budget across unfolded results (default 1024)" },
+                        "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
+                        "query": { "type": "string", "description": "Optional case-insensitive substring filter over asset URI and projection label" }
+                    },
+                    "required": []
+                }
+            },
+            {
+                "name": "singular_hydrate",
+                "description": "Lazily hydrate an exact source span from disk",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "proj_id": { "type": "integer", "minimum": 1, "description": "1-based projection ID to hydrate" },
+                        "discovery_mode": { "type": "boolean", "description": "When true, fails closed with DiscoveryModeBlocked (default false)" },
+                        "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum byte cap for disk read" }
+                    },
+                    "required": ["proj_id"]
+                }
+            },
+            {
+                "name": "singular_annotate",
+                "description": "Append Blackboard notes or validated ConceptLattice edges",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "Observation or hypothesis summary" },
+                        "author": { "type": "string", "description": "Author identifier (default agent)" },
+                        "asset_id": { "type": "integer", "minimum": 1, "description": "Optional related asset_id" },
+                        "concept_node_id": { "type": "integer", "minimum": 1, "description": "Optional ConceptNode ID to create or link" },
+                        "concept_rank": { "type": "integer", "minimum": 1, "description": "ConceptNode rank for acyclic ordering" },
+                        "concept_label": { "type": "string", "description": "ConceptNode label" },
+                        "concept_gist": { "type": "string", "description": "ConceptNode gist (defaults to summary)" },
+                        "evidence_proj_ids": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "description": "Projection IDs evidencing the concept node"
+                        }
+                    },
+                    "required": ["summary"]
+                }
+            }
+        ]
+    })
 }
 
 /// Runs the newline-delimited MCP `2026-07-28` JSON-RPC 2.0 stdio loop, flushing after every response.
@@ -394,6 +574,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
+    let mut cache = ServeCache::default();
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
@@ -424,18 +605,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                     "serverInfo": { "name": "singular", "version": env!("CARGO_PKG_VERSION") }
                 }),
             ),
-            "tools/list" => ok_resp(
-                id,
-                json!({
-                    "tools": [
-                        { "name": "singular_ingest", "description": "Ingest a file or directory into .singular/index.db" },
-                        { "name": "singular_discover", "description": "Context-lean discovery over Fold Layer 1 without raw hydration" },
-                        { "name": "singular_unfold", "description": "Unfold deeper token layers within max_token_budget" },
-                        { "name": "singular_hydrate", "description": "Lazily hydrate an exact source span from disk" },
-                        { "name": "singular_annotate", "description": "Append Blackboard notes or validated ConceptLattice edges" }
-                    ]
-                }),
-            ),
+            "tools/list" => ok_resp(id, tools_list_json()),
             "tools/call" => {
                 let tool_name = req
                     .params
@@ -443,7 +613,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let tool_args = req.params.get("arguments").unwrap_or(&Value::Null);
-                match handle_tool_call(db_path, tool_name, tool_args) {
+                match handle_tool_call(db_path, &mut cache, tool_name, tool_args) {
                     Ok(val) => ok_resp(
                         id,
                         json!({

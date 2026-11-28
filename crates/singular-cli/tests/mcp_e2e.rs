@@ -33,10 +33,11 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
         serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"singular_ingest","arguments":{"path":base}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"singular_discover","arguments":{"max_token_budget":512}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"singular_discover","arguments":{"query":"answer","max_token_budget":512}}}),
         serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"singular_unfold","arguments":{"requested_depth":2,"max_token_budget":512}}}),
         serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"singular_hydrate","arguments":{"proj_id":1}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"singular_annotate","arguments":{"author":"e2e","summary":"Verified","concept_node_id":1,"concept_rank":1,"concept_label":"Answer","evidence_proj_ids":[1]}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"singular_hydrate","arguments":{"proj_id":1,"discovery_mode":true}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"singular_annotate","arguments":{"author":"e2e","summary":"Verified","concept_node_id":1,"concept_rank":1,"concept_label":"Answer","evidence_proj_ids":[1]}}}),
     ];
 
     {
@@ -51,13 +52,18 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
 
     let stdout_str = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<&str> = stdout_str.lines().collect();
-    assert_eq!(lines.len(), 7, "stdout: {stdout_str}");
+    assert_eq!(lines.len(), 8, "stdout: {stdout_str}");
 
     let init: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(init["result"]["protocolVersion"], "2026-07-28");
 
     let list: Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object", "missing inputSchema on {tool}");
+        assert!(tool["inputSchema"]["properties"].is_object());
+    }
 
     let ingest: Value = serde_json::from_str(lines[2]).unwrap();
     let ingest_payload: Value =
@@ -68,13 +74,24 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
     let discover_payload: Value =
         serde_json::from_str(discover["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(discover_payload["raw_hydration_allowed"], false);
+    let projs = discover_payload["projections"].as_array().unwrap();
+    assert!(!projs.is_empty());
+    assert!(projs[0]["uri"].as_str().unwrap().contains("lib.rs") || projs[0]["uri"].as_str().unwrap().contains("notes.md"));
+    assert!(projs[0]["label"].as_str().unwrap().to_lowercase().contains("answer"));
+    assert!(projs[0]["coord"].is_object());
 
     let hydrate: Value = serde_json::from_str(lines[5]).unwrap();
     let hydrate_payload: Value =
         serde_json::from_str(hydrate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(!hydrate_payload["text"].as_str().unwrap().is_empty());
 
-    let annotate: Value = serde_json::from_str(lines[6]).unwrap();
+    let hydrate_blocked: Value = serde_json::from_str(lines[6]).unwrap();
+    assert!(hydrate_blocked["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("DiscoveryModeBlocked"));
+
+    let annotate: Value = serde_json::from_str(lines[7]).unwrap();
     let annotate_payload: Value =
         serde_json::from_str(annotate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(annotate_payload["blackboard_len"], 1);

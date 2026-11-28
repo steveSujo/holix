@@ -306,7 +306,8 @@ pub mod sqlite_db {
                  modality TEXT NOT NULL,
                  extractor_id INTEGER NOT NULL,
                  coord TEXT NOT NULL,
-                 kinds TEXT NOT NULL
+                 kinds TEXT NOT NULL,
+                 label TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS folded_layers (
                  proj_id INTEGER NOT NULL REFERENCES projections(proj_id) ON DELETE CASCADE,
@@ -339,6 +340,10 @@ pub mod sqlite_db {
              );",
         )
         .map_err(map_sql)?;
+        let _ = conn.execute(
+            "ALTER TABLE projections ADD COLUMN label TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(conn)
     }
 
@@ -372,7 +377,7 @@ pub mod sqlite_db {
 
         for proj in snap.projections.values() {
             tx.execute(
-                "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds, label) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     i64::from(proj.id),
                     i64::try_from(proj.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
@@ -380,6 +385,7 @@ pub mod sqlite_db {
                     i64::from(proj.extractor_id),
                     encode_coord(proj.coord),
                     encode_kinds(&proj.kinds),
+                    proj.label,
                 ],
             )
             .map_err(map_sql)?;
@@ -487,7 +493,7 @@ pub mod sqlite_db {
 
         {
             let mut stmt = conn
-                .prepare("SELECT proj_id, asset_id, modality, extractor_id, coord, kinds FROM projections ORDER BY proj_id")
+                .prepare("SELECT proj_id, asset_id, modality, extractor_id, coord, kinds, label FROM projections ORDER BY proj_id")
                 .map_err(map_sql)?;
             let rows = stmt
                 .query_map([], |row| {
@@ -498,11 +504,12 @@ pub mod sqlite_db {
                         row.get::<_, i64>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
                     ))
                 })
                 .map_err(map_sql)?;
             for row in rows {
-                let (pid, aid, mod_s, ext, coord_s, kinds_s) = row.map_err(map_sql)?;
+                let (pid, aid, mod_s, ext, coord_s, kinds_s, label) = row.map_err(map_sql)?;
                 let id = u32::try_from(pid)
                     .map_err(|_| PersistError::CorruptSchema("bad proj_id".into()))?;
                 let asset_id = u64::try_from(aid)
@@ -519,6 +526,7 @@ pub mod sqlite_db {
                         coord: decode_coord(&coord_s)?,
                         layer_tokens: Vec::new(),
                         kinds: decode_kinds(&kinds_s)?,
+                        label,
                     },
                 );
             }
@@ -692,14 +700,15 @@ pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistErr
                 .collect::<Vec<_>>()
                 .join(",");
             out.push_str(&format!(
-                "P|{}|{}|{}|{}|{}|{}|{}\n",
+                "P|{}|{}|{}|{}|{}|{}|{}|{}\n",
                 proj.id,
                 proj.asset_id,
                 modality_to_str(proj.modality),
                 proj.extractor_id,
                 encode_coord(proj.coord),
                 layers,
-                encode_kinds(&proj.kinds)
+                encode_kinds(&proj.kinds),
+                proj.label.replace('|', " ").replace(['\n', '\r'], " ")
             ));
         }
         if let Some(parent) = path.parent() {
@@ -777,6 +786,7 @@ pub fn load_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
                             coord: decode_coord(coord_s)?,
                             layer_tokens,
                             kinds: decode_kinds(kinds_s)?,
+                            label: parts.get(7).copied().unwrap_or("").to_string(),
                         },
                     );
                 }
@@ -824,6 +834,7 @@ mod tests {
                 },
                 layer_tokens: vec![3],
                 kinds: vec![TokenKind::Semantic],
+                label: "fn main() {}".to_string(),
             },
         );
         assert!(snap.is_unchanged(1, hash));

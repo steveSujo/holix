@@ -185,6 +185,7 @@ mod tests {
                 },
                 layer_tokens: vec![2],
                 kinds: vec![TokenKind::Semantic],
+                label: String::new(),
             })
             .unwrap();
 

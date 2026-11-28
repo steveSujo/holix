@@ -33,6 +33,7 @@ pub struct FoldedProjection {
     pub coord: Coordinate,
     pub layer_tokens: Vec<u32>,
     pub kinds: Vec<TokenKind>,
+    pub label: String,
 }
 
 impl FoldedProjection {
@@ -114,11 +115,27 @@ impl IndexStore {
 
     /// Builds `(proj_id, CandidateCore)` pairs at `depth` for budget-bounded retrieval.
     pub fn candidates(&self, depth: usize) -> Vec<(u32, CandidateCore)> {
+        self.candidates_matching(depth, None)
+    }
+
+    /// Builds `(proj_id, CandidateCore)` pairs at `depth`, optionally filtered case-insensitively by `query` against `asset.uri` and `proj.label`.
+    pub fn candidates_matching(&self, depth: usize, query: Option<&str>) -> Vec<(u32, CandidateCore)> {
+        let q_lower = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
         let mut out = Vec::new();
         for proj in &self.projections {
             let Some(asset) = self.assets.get(&proj.asset_id) else {
                 continue;
             };
+            if let Some(ref needle) = q_lower {
+                let uri_match = asset.uri.to_lowercase().contains(needle);
+                let label_match = proj.label.to_lowercase().contains(needle);
+                if !uri_match && !label_match {
+                    continue;
+                }
+            }
             let Some(token_count) = proj.unfolded_tokens(depth) else {
                 continue;
             };
@@ -196,6 +213,7 @@ mod tests {
                 },
                 layer_tokens: vec![12],
                 kinds: vec![TokenKind::Semantic],
+                label: String::new(),
             }),
             Err(StoreError::InvalidCoordinate)
         );
@@ -212,6 +230,7 @@ mod tests {
                 },
                 layer_tokens: vec![10, 20, 30],
                 kinds: vec![TokenKind::Semantic, TokenKind::OpaqueTransport],
+                label: String::new(),
             })
             .unwrap();
 

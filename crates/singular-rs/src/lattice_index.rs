@@ -176,6 +176,7 @@ mod tests {
                 },
                 layer_tokens: vec![5],
                 kinds: vec![TokenKind::Semantic],
+                label: String::new(),
             })
             .unwrap();
         store
@@ -190,6 +191,7 @@ mod tests {
                 },
                 layer_tokens: vec![5],
                 kinds: vec![TokenKind::Semantic],
+                label: String::new(),
             })
             .unwrap();
 

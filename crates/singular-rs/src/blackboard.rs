@@ -18,10 +18,20 @@ pub fn retrieve_context(
     query: RetrievalQueryCore,
     max_results: usize,
 ) -> Option<RetrievalBundle> {
+    retrieve_context_filtered(store, query, max_results, None)
+}
+
+/// Runs metadata-filtered, optional text-query-filtered, token-budgeted retrieval over `store`.
+pub fn retrieve_context_filtered(
+    store: &IndexStore,
+    query: RetrievalQueryCore,
+    max_results: usize,
+    text_query: Option<&str>,
+) -> Option<RetrievalBundle> {
     if max_results == 0 {
         return None;
     }
-    let pairs = store.candidates(query.requested_depth as usize);
+    let pairs = store.candidates_matching(query.requested_depth as usize, text_query);
     let cands: Vec<_> = pairs.iter().map(|(_, c)| *c).collect();
     let mut out_indices = vec![0usize; max_results];
     let summary = pack_within_budget(&cands, query, &mut out_indices)?;
@@ -171,6 +181,7 @@ mod tests {
                 },
                 layer_tokens: vec![30, 50],
                 kinds: vec![TokenKind::Semantic],
+                label: String::new(),
             })
             .unwrap();
         store
@@ -185,6 +196,7 @@ mod tests {
                 },
                 layer_tokens: vec![40, 50],
                 kinds: vec![TokenKind::Semantic],
+                label: String::new(),
             })
             .unwrap();
 
