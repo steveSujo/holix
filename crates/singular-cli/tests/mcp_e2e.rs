@@ -215,3 +215,187 @@ fn routes_discover_unfold_and_hydrate_across_mounted_repos() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
+    let base = std::env::temp_dir().join("singular_m8_5_full_dmz_e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    let crate_a = base.join("crate-a");
+    let cli_b = base.join("cli-b");
+    let dmz = base.join("dmz");
+    std::fs::create_dir_all(crate_a.join("src")).unwrap();
+    std::fs::create_dir_all(cli_b.join("src")).unwrap();
+
+    std::fs::write(
+        crate_a.join("src").join("lib.rs"),
+        "pub fn tile_edge_guard(w: u32) -> u32 {\n    w.max(1)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cli_b.join("src").join("main.rs"),
+        "pub fn run_cli() -> u32 {\n    0\n}\n",
+    )
+    .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_singular");
+
+    assert!(Command::new(exe)
+        .current_dir(&crate_a)
+        .args(["ingest", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(exe)
+        .current_dir(&cli_b)
+        .args(["ingest", "."])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(exe)
+        .args(["dmz", "init"])
+        .arg(&dmz)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(exe)
+        .current_dir(&cli_b)
+        .args(["mount", "crate-a"])
+        .arg(&crate_a)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(exe)
+        .current_dir(&cli_b)
+        .args(["mount", "dmz"])
+        .arg(&dmz)
+        .arg("--rw")
+        .status()
+        .unwrap()
+        .success());
+
+    let mut child = Command::new(exe)
+        .current_dir(&cli_b)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_report",
+                "arguments": {
+                    "id": "tile-edge-01",
+                    "target": "singular://crate-a/src/lib.rs#tile_edge_guard",
+                    "reported_from": "cli-b",
+                    "status": "open",
+                    "title": "Tile Edge Guard",
+                    "body": "Clamp zero-width tiles cleanly."
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_report",
+                "arguments": {
+                    "repo": "crate-a",
+                    "target": "singular://crate-a/src/lib.rs#tile_edge_guard",
+                    "body": "Must fail closed on readonly mount."
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_discover",
+                "arguments": {
+                    "include_mounts": true,
+                    "max_token_budget": 512
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_hydrate",
+                "arguments": {
+                    "ref": "singular://crate-a/src/lib.rs#tile_edge_guard"
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_hydrate",
+                "arguments": {
+                    "ref": "singular://dmz/crates/crate-a/tile-edge-01.md#target"
+                }
+            }
+        }),
+    ];
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+
+    let stdout_str = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout_str.lines().collect();
+    assert_eq!(lines.len(), 5, "stdout: {stdout_str}");
+
+    let rep_ok: Value = serde_json::from_str(lines[0]).unwrap();
+    let rep_payload: Value =
+        serde_json::from_str(rep_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rep_payload["repo"], "dmz");
+    assert_eq!(rep_payload["rel_path"], "crates/crate-a/tile-edge-01.md");
+
+    let rep_ro: Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(rep_ro["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("ReadOnlyMountBlocked"));
+
+    let discover: Value = serde_json::from_str(lines[2]).unwrap();
+    let d_payload: Value =
+        serde_json::from_str(discover["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = d_payload["projections"].as_array().unwrap();
+    assert!(projs.iter().any(|p| p["repo"] == "local"));
+    assert!(projs.iter().any(|p| p["repo"] == "crate-a"));
+    assert!(projs.iter().any(|p| p["repo"] == "dmz"));
+
+    let hyd_a: Value = serde_json::from_str(lines[3]).unwrap();
+    let ha_payload: Value =
+        serde_json::from_str(hyd_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ha_payload["repo"], "crate-a");
+    assert!(ha_payload["text"].as_str().unwrap().contains("tile_edge_guard"));
+
+    let hyd_dmz: Value = serde_json::from_str(lines[4]).unwrap();
+    let hd_payload: Value =
+        serde_json::from_str(hyd_dmz["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(hd_payload["repo"], "dmz");
+    assert!(hd_payload["text"]
+        .as_str()
+        .unwrap()
+        .contains("singular://crate-a/src/lib.rs#tile_edge_guard"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

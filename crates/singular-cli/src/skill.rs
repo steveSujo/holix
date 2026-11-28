@@ -20,6 +20,8 @@ mod tests {
             "singular_unfold",
             "singular_hydrate",
             "singular_annotate",
+            "singular_report",
+            "singular://",
         ] {
             assert!(rendered.contains(tool), "missing tool {tool} in SKILL.md");
         }

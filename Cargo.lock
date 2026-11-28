@@ -887,7 +887,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "singular-cli"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "clap",
  "serde",
@@ -900,11 +900,11 @@ dependencies = [
 
 [[package]]
 name = "singular-core-verified"
-version = "0.8.1"
+version = "0.9.0"
 
 [[package]]
 name = "singular-pdf-rs"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "hayro",
  "memmap2",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "singular-rs"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "rusqlite",
  "singular-core-verified",

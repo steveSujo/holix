@@ -1,46 +1,47 @@
 ---
 name: singular
-description: Use Singular's index-only MCP tools to search, progressively unfold, lazily hydrate, and annotate any repository (code, Markdown, PDFs) within strict token budgets.
+description: Use Singular's index-only MCP tools to search, progressively unfold, lazily hydrate, annotate, and report cross-repo issues within strict token budgets.
 version: {version}
 ---
 
 # Singular Tooling Skill (v{version})
 
-Singular is a local, index-only context engine (`.singular/index.db`). It stores structural coordinates, folded token layers, and concept links without duplicating raw files. Use it to locate exact spans before reading files from disk.
+Singular is an index-only context engine (`.singular/index.db`) with federated read-only mounts and a read-write Global DMZ. It stores structural coordinates, folded token layers, concept links, and portable `singular://` URIs without duplicating raw files.
 
 ## Core Workflow (Progressive Disclosure)
 
-Follow this order on any unfamiliar or large repository:
+Follow this order on any workspace or mounted dependency:
 
-1. **Ensure Index Is Fresh (`singular_ingest`):**
-   - Run once on a new workspace or after editing files on disk.
-   - Pass `path` (e.g., `"src"`, `"docs"`, or a specific file). Unchanged files are skipped automatically via content hash.
+1. **Passive Delta Sync & Ingest (`singular_ingest`):**
+   - `singular_discover`, `singular_unfold`, and `singular_hydrate` automatically re-index changed local files on read.
+   - Run `singular_ingest` explicitly only when adding a brand-new root directory.
 2. **Search Without Reading Disk (`singular_discover`):**
    - Start here instead of grepping or opening whole files.
-   - Pass `query` (symbol, keyword, or path fragment) and a tight `max_token_budget` (e.g., `256`–`512`).
-   - Returns `proj_id`, `asset_id`, `uri`, `coord`, `label`, and `layers` with `raw_hydration_allowed: false`.
+   - Pass `query` and a tight `max_token_budget` (`256` to `512`), plus optional `repo` or `include_mounts: true` to search mounted upstream crates and DMZ notes.
+   - Returns `proj_id`, `repo`, `ref` (`singular://<repo>/<rel-path>#<anchor>`), `uri`, `coord`, `label`, `layers`, and compact `concepts` / `blackboard` notes.
 3. **Expand Context Within Budget (`singular_unfold`):**
-   - When `label` alone is not enough, call `singular_unfold` with `query` (or `asset_id`), `requested_depth` (`1`, `2`, ...), and `max_token_budget` to inspect deeper folded layers before touching raw bytes.
+   - When `label` alone is insufficient, call `singular_unfold` with `query`, `ref`, or `asset_id` plus `requested_depth` (`1`, `2`, ...) and `max_token_budget`.
 4. **Read Exact Spans (`singular_hydrate`):**
-   - Only hydrate the specific `proj_id` values returned by `singular_discover` or `singular_unfold`.
-   - Pass `proj_id` and `discovery_mode: false` (setting `discovery_mode: true` intentionally fails closed with `DiscoveryModeBlocked`).
-   - Returns only the exact validated byte/character span from disk.
-5. **Persist Findings (`singular_annotate`):**
-   - Record cross-file insights, architectural links, or hypotheses on the shared blackboard using `summary` (and optional `asset_id`, `concept_node_id`, `evidence_proj_ids`) so later turns or agents do not re-derive them.
+   - Hydrate using `ref: "singular://<repo>/<rel-path>#<anchor>"` (preferred across repos and self-heals on local edits) or `proj_id`.
+   - Pass `discovery_mode: false` (`discovery_mode: true` fails closed with `DiscoveryModeBlocked`).
+   - Supported anchors: `#b:<start>-<end>` (byte span), `#p:<page>` (0-based PDF page), `#t:<start_ms>-<end_ms>`, `#<symbol>`, and `@concept/<label>`.
+5. **Persist Findings (`singular_annotate` & `singular_report`):**
+   - Use `singular_annotate` to store local `Blackboard` notes and upward `ConceptLattice` links.
+   - Use `singular_report` to write atomic Markdown notes (with quoted YAML frontmatter `id`, `target: "singular://..."`, `reported_from`, `status: "open" | "workaround" | "fixed"`) into a `readonly = false` DMZ mount (`singular dmz init <path>` + `singular mount dmz <path> --rw`). Writes to `readonly = true` mounts fail closed.
 
 ## Tool Reference
 
 | Tool | Key Parameters | Purpose |
 | :--- | :--- | :--- |
-| `singular_ingest` | `path` | Index or refresh a file or directory into `.singular/index.db`. |
-| `singular_discover` | `query`, `max_token_budget`, `asset_id` | Zero-disk-read discovery returning `proj_id`, `uri`, `coord`, `label`. |
-| `singular_unfold` | `query`, `requested_depth`, `max_token_budget`, `asset_id` | Budget-capped deeper folded layers. |
-| `singular_hydrate` | `proj_id`, `discovery_mode` (`false`), `max_bytes` | Lazy disk read of one exact verified span. |
-| `singular_annotate` | `summary`, `asset_id`, `concept_node_id`, `evidence_proj_ids` | Write validated notes or upward links to the blackboard. |
+| `singular_ingest` | `path` | Index a file or directory root into `.singular/index.db`. |
+| `singular_discover` | `query`, `max_token_budget`, `repo`, `include_mounts`, `ref` | Zero-disk-read discovery emitting `singular://` refs and compact notes. |
+| `singular_unfold` | `query`, `requested_depth`, `max_token_budget`, `repo`, `include_mounts`, `ref` | Budget-capped deeper folded layers across local or mounted repos. |
+| `singular_hydrate` | `ref` or `proj_id`, `repo`, `discovery_mode` (`false`), `max_bytes` | Lazy disk read of an exact verified span with `ref` self-healing. |
+| `singular_annotate` | `summary`, `asset_id`, `concept_node_id`, `evidence_proj_ids` | Write validated notes or upward links to the local blackboard. |
+| `singular_report` | `target`, `body`, `title`, `reported_from`, `status`, `repo`, `id` | Write and auto-ingest a DMZ Markdown report into a `--rw` mount. |
 
 ## Operating Rules
 
-- **Never guess `proj_id`:** IDs are 1-based and come from `singular_discover` or `singular_unfold`.
-- **Keep discovery budgets tight:** Prefer `max_token_budget: 256` with a specific `query` over broad, high-budget dumps.
-- **Re-ingest on stale-file errors:** If `singular_hydrate` rejects a span because the file changed on disk, call `singular_ingest` on that file and re-discover.
-- **Prefer Singular over full-file reads:** Use `singular_discover` -> `singular_hydrate` to pull targeted definitions, sections, or PDF regions instead of loading entire files into context.
+- **Prefer `ref` URIs over raw `proj_id`:** Portable `singular://` references survive local edits (`reindexed: true`) and resolve across mounted workspaces.
+- **Keep discovery budgets tight:** Prefer `max_token_budget: 256` with a specific `query`.
+- **Never write to upstream mounts:** Upstream crates are mounted read-only; target the `--rw` DMZ mount via `singular_report`.
