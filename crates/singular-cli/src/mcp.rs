@@ -1095,6 +1095,94 @@ pub(crate) fn handle_federated_tool_call(
                 "edges_len": cache.snap.edges.len(),
             }))
         }
+        "singular_report" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing target singular:// URI".to_string())?
+                .to_string();
+            let body = args
+                .get("body")
+                .or_else(|| args.get("summary"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing report body or summary".to_string())?
+                .to_string();
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let reported_from = args
+                .get("reported_from")
+                .and_then(Value::as_str)
+                .unwrap_or("local")
+                .to_string();
+            let status_str = args
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("open");
+            let status = crate::dmz::ReportStatus::parse(status_str)?;
+            let id = args.get("id").and_then(Value::as_str).map(str::to_string);
+
+            fed.refresh_mounts()?;
+            let dmz_alias = match args.get("repo").and_then(Value::as_str) {
+                Some("local") => {
+                    return Err(
+                        "ReadOnlyMountBlocked: singular_report requires a mounted read-write DMZ repo, not 'local'"
+                            .to_string(),
+                    );
+                }
+                Some(alias) => alias.to_string(),
+                None => {
+                    let rw: Vec<&str> = fed
+                        .mounts
+                        .iter()
+                        .filter(|(_, m)| !m.readonly)
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    match rw.as_slice() {
+                        [only] => (*only).to_string(),
+                        [] => {
+                            return Err(
+                                "no read-write DMZ mount configured; mount one with 'singular mount <alias> <path> --rw'"
+                                    .to_string(),
+                            );
+                        }
+                        _ => {
+                            return Err(
+                                "multiple read-write DMZ mounts configured; specify 'repo'"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            };
+
+            let dmz_repo = repo_mut(fed, &dmz_alias)?;
+            let written = crate::dmz::write_dmz_report(
+                &dmz_repo.alias,
+                &dmz_repo.root,
+                dmz_repo.readonly,
+                &crate::dmz::ReportRequest {
+                    id,
+                    target,
+                    reported_from,
+                    status,
+                    title,
+                    body,
+                },
+            )?;
+            dmz_repo.cache.loaded = false;
+            dmz_repo.ensure_loaded()?;
+            Ok(json!({
+                "id": written.id,
+                "repo": dmz_alias,
+                "rel_path": written.rel_path,
+                "ref": written.dmz_ref,
+                "status": written.status.as_str(),
+                "target": written.target,
+            }))
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -1181,6 +1269,24 @@ fn tools_list_json() -> Value {
                         }
                     },
                     "required": ["summary"]
+                }
+            },
+            {
+                "name": "singular_report",
+                "description": "Write and auto-ingest a Markdown report with YAML frontmatter into a read-write DMZ mount",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "Target singular:// URI being reported" },
+                        "body": { "type": "string", "description": "Markdown report body" },
+                        "summary": { "type": "string", "description": "Alias for body when brief" },
+                        "title": { "type": "string", "description": "Optional Markdown heading" },
+                        "reported_from": { "type": "string", "description": "Origin repo or agent identifier (default local)" },
+                        "status": { "type": "string", "enum": ["open", "workaround", "fixed"], "description": "Report status (default open)" },
+                        "repo": { "type": "string", "description": "Optional DMZ mount alias (auto-selects unique --rw mount if omitted)" },
+                        "id": { "type": "string", "description": "Optional report ID matching [a-zA-Z0-9_-]+" }
+                    },
+                    "required": ["target"]
                 }
             }
         ]

@@ -1,3 +1,4 @@
+mod dmz;
 mod mcp;
 mod registry;
 mod skill;
@@ -34,6 +35,15 @@ enum Commands {
         global: bool,
     },
     Mounts,
+    Dmz {
+        #[command(subcommand)]
+        command: DmzCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DmzCommands {
+    Init { path: PathBuf },
 }
 
 fn main() {
@@ -171,5 +181,14 @@ fn main() {
                 println!("{} [{}] {} ({})", entry.alias, mode, entry.path, status);
             }
         }
+        Commands::Dmz { command } => match command {
+            DmzCommands::Init { path } => match dmz::init_dmz_repo(&path) {
+                Ok(()) => println!("singular: initialized DMZ repo at {}", path.display()),
+                Err(e) => {
+                    eprintln!("singular: dmz init error: {e}");
+                    std::process::exit(1);
+                }
+            },
+        },
     }
 }

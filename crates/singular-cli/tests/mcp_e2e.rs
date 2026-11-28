@@ -59,7 +59,7 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
 
     let list: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "missing inputSchema on {tool}");
         assert!(tool["inputSchema"]["properties"].is_object());
