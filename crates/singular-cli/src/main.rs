@@ -1,4 +1,5 @@
 mod mcp;
+mod skill;
 
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ enum Commands {
     Ingest { path: PathBuf },
     Serve,
     Status,
+    Skill,
 }
 
 fn main() {
@@ -82,6 +84,9 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        Commands::Skill => {
+            print!("{}", skill::render_skill());
         }
     }
 }
