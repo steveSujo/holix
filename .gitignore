@@ -1,5 +1,6 @@
 # Build & formal caches
 /target/
+/.singular/
 formal/.lake/
 formal/SingularGenerated/
 **/*.llbc

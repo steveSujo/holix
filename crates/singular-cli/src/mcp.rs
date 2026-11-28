@@ -70,7 +70,9 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let p = entry.path();
-            if p.file_name().is_some_and(|n| n == ".singular" || n == "target") {
+            if p.file_name().is_some_and(|n| {
+                n == ".singular" || n == "target" || n == ".lake" || n == ".git" || n == "SingularGenerated"
+            }) {
                 continue;
             }
             collect_files(&p, out)?;
