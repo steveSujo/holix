@@ -59,7 +59,7 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
 
     let list: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "missing inputSchema on {tool}");
         assert!(tool["inputSchema"]["properties"].is_object());
@@ -396,6 +396,121 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
         .as_str()
         .unwrap()
         .contains("singular://crate-a/src/lib.rs#tile_edge_guard"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn yaml_slicer_and_singular_concepts_roundtrip() {
+    let base = std::env::temp_dir().join("singular_m8_2b_3b_e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("tasks")).unwrap();
+    std::fs::write(
+        base.join("tasks").join("epic_test.yml"),
+        "\
+epic: M8
+stories:
+  - id: STORY-M8-01
+    title: YAML Slicer
+    tasks:
+      - id: TASK-M8-009
+        title: Emit task labels
+        status: done
+",
+    )
+    .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_singular");
+    assert!(Command::new(exe)
+        .current_dir(&base)
+        .args(["ingest", "."])
+        .status()
+        .unwrap()
+        .success());
+
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let long_gist = "Full architectural gist preserved across /compact without truncation.";
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_discover",
+                "arguments": { "query": "TASK-M8-009", "max_token_budget": 256 }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_annotate",
+                "arguments": {
+                    "author": "agent-m8",
+                    "summary": "Verified YAML task slicing",
+                    "concept_node_id": 42,
+                    "concept_rank": 1,
+                    "concept_label": "YamlTaskSlicer",
+                    "concept_gist": long_gist,
+                    "evidence_proj_ids": [1]
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "singular_concepts",
+                "arguments": { "ref": "singular://local/@concept/YamlTaskSlicer" }
+            }
+        }),
+    ];
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3);
+
+    let disc: Value = serde_json::from_str(lines[0]).unwrap();
+    let disc_payload: Value =
+        serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = disc_payload["projections"].as_array().unwrap();
+    assert!(!projs.is_empty(), "projs: {projs:?}");
+    assert!(projs[0]["label"]
+        .as_str()
+        .unwrap()
+        .contains("TASK-M8-009: Emit task labels"));
+    assert!(projs[0]["ref"]
+        .as_str()
+        .unwrap()
+        .starts_with("singular://local/tasks/epic_test.yml#b:"));
+
+    let concepts: Value = serde_json::from_str(lines[2]).unwrap();
+    let concepts_payload: Value =
+        serde_json::from_str(concepts["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let list = concepts_payload["concepts"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["gist"], long_gist);
+    assert_eq!(list[0]["evidence_proj_ids"], serde_json::json!([1]));
+    assert_eq!(list[0]["upward_edges"].as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["blackboard_notes"].as_array().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&base);
 }

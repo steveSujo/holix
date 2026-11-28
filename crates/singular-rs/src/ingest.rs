@@ -183,6 +183,141 @@ pub fn patch_perceptual_buffer(buf: &mut [u8], ops: &[ResidualOp]) -> bool {
     apply_residual_patch(buf, ops)
 }
 
+fn unquote_yaml_scalar(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn yaml_kv_value<'a>(trimmed_line: &'a str, key: &str) -> Option<&'a str> {
+    let without_dash = trimmed_line
+        .strip_prefix("- ")
+        .map(str::trim_start)
+        .unwrap_or(trimmed_line);
+    let rest = without_dash.strip_prefix(key)?;
+    let val = rest.trim_start().strip_prefix(':')?;
+    let clean = unquote_yaml_scalar(val);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn is_yaml_section_start(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed == "..." {
+        return false;
+    }
+    if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.contains(':') {
+        return true;
+    }
+    trimmed.starts_with("- id:") || trimmed.starts_with("- epic:") || trimmed.starts_with("- name:")
+}
+
+fn yaml_section_label(section: &str) -> String {
+    let mut id_val: Option<&str> = None;
+    let mut title_val: Option<&str> = None;
+    let mut first_line: Option<&str> = None;
+
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        if first_line.is_none() {
+            first_line = Some(trimmed);
+        }
+        if id_val.is_none() {
+            id_val = yaml_kv_value(trimmed, "id").or_else(|| yaml_kv_value(trimmed, "epic"));
+        }
+        if title_val.is_none() {
+            title_val =
+                yaml_kv_value(trimmed, "title").or_else(|| yaml_kv_value(trimmed, "name"));
+        }
+    }
+
+    match (id_val, title_val) {
+        (Some(id), Some(title)) => make_projection_label(&format!("{id}: {title}")),
+        (Some(id), None) => make_projection_label(id),
+        (None, _) => make_projection_label(first_line.unwrap_or("yaml")),
+    }
+}
+
+/// Deterministic YAML slicer emitting `TASK-*` / `STORY-*` / top-level `TextRange` projections.
+pub fn ingest_yaml(
+    store: &mut IndexStore,
+    asset_id: u64,
+    uri: String,
+    extractor_id: u32,
+    text: &str,
+    next_proj_id: &mut u32,
+) -> Result<Vec<u32>, IngestError> {
+    if text.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+    store.register_asset(AssetRecord {
+        asset_id,
+        modality: Modality::Text,
+        payload_len: text.len() as u64,
+        uri,
+        mtime_ms: 0,
+    })?;
+
+    let mut boundaries: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if is_yaml_section_start(line) {
+            boundaries.push(offset);
+        }
+        offset += raw_line.len();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, &start) in boundaries.iter().enumerate() {
+        let raw_end = boundaries.get(idx + 1).copied().unwrap_or(text.len());
+        let mut end = raw_end;
+        while end > start && text.as_bytes()[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end > start {
+            ranges.push((start, end));
+        }
+    }
+    if ranges.is_empty() {
+        ranges.push((0, text.len()));
+    }
+
+    let mut ids = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let slice = text.get(start..end).unwrap_or("");
+        let proj_id = *next_proj_id;
+        *next_proj_id = next_proj_id.saturating_add(1);
+        store.insert_projection(FoldedProjection {
+            id: proj_id,
+            asset_id,
+            modality: Modality::Text,
+            extractor_id,
+            coord: Coordinate::TextRange {
+                start_char: start as u64,
+                end_char: end as u64,
+            },
+            layer_tokens: vec![estimate_text_tokens(end - start)],
+            kinds: vec![TokenKind::Semantic],
+            label: yaml_section_label(slice),
+        })?;
+        ids.push(proj_id);
+    }
+
+    Ok(ids)
+}
+
 /// Supported source languages for Tree-sitter AST symbol slicing.
 #[cfg(feature = "tree-sitter-ast")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,5 +589,52 @@ mod tests {
         )
         .unwrap();
         assert!(!md_ids.is_empty());
+    }
+
+    #[test]
+    fn yaml_slicer_emits_story_and_task_labels() {
+        use super::ingest_yaml;
+        let mut store = IndexStore::new();
+        let mut next_id = 1;
+        let yaml = "\
+epic: M8
+title: Federated Mounts
+
+stories:
+  - id: STORY-M8-01
+    title: Upstream Mounts
+    tasks:
+      - id: TASK-M8-001
+        title: Implement registry.rs
+        status: done
+      - id: TASK-M8-002
+        title: Implement uri.rs
+        status: pending
+";
+        let ids = ingest_yaml(
+            &mut store,
+            200,
+            "tasks/epic_m8.yml".to_string(),
+            1,
+            yaml,
+            &mut next_id,
+        )
+        .unwrap();
+        let labels: Vec<&str> = ids
+            .iter()
+            .map(|id| store.projection(*id).unwrap().label.as_str())
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.starts_with("STORY-M8-01: Upstream Mounts")),
+            "expected STORY-M8-01 label, got {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.starts_with("TASK-M8-001: Implement registry.rs")),
+            "expected TASK-M8-001 label, got {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.starts_with("TASK-M8-002: Implement uri.rs")),
+            "expected TASK-M8-002 label, got {labels:?}"
+        );
     }
 }

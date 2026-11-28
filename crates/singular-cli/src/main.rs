@@ -12,8 +12,13 @@ use clap::{Parser, Subcommand};
 use singular_rs::persist::{load_snapshot, load_snapshot_readonly, save_snapshot, IndexSnapshot};
 
 #[derive(Debug, Parser)]
-#[command(name = "singular", about = "Singular formal-verified context-lean index CLI & MCP server")]
+#[command(
+    name = "singular",
+    version,
+    about = "Singular formal-verified context-lean index CLI & MCP server"
+)]
 struct Cli {
+    /// Path to the SQLite index database
     #[arg(long, default_value = ".singular/index.db")]
     db: PathBuf,
     #[command(subcommand)]
@@ -22,19 +27,33 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    Ingest { path: PathBuf },
-    Serve,
-    Status,
-    Skill,
-    Mount {
-        alias: String,
+    /// Index a file or directory into .singular/index.db
+    Ingest {
+        /// File or directory path to ingest
         path: PathBuf,
+    },
+    /// Run the MCP stdio server (JSON-RPC 2.0)
+    Serve,
+    /// Print index database counts (assets, projections, concepts, edges, blackboard)
+    Status,
+    /// Render the version-stamped SKILL.md for agent discovery
+    Skill,
+    /// Register a read-only or read-write mounted repository alias
+    Mount {
+        /// Short alias used in singular://<alias>/... URIs
+        alias: String,
+        /// Path to the mounted repository root
+        path: PathBuf,
+        /// Allow writes (used for DMZ report repositories)
         #[arg(long)]
         rw: bool,
+        /// Write to ~/.singular/registry.toml instead of .singular/mounts.toml
         #[arg(long)]
         global: bool,
     },
+    /// List configured repository mounts and their index status
     Mounts,
+    /// Manage Global DMZ report repositories
     Dmz {
         #[command(subcommand)]
         command: DmzCommands,
@@ -43,7 +62,11 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum DmzCommands {
-    Init { path: PathBuf },
+    /// Initialize a Git-ready Global DMZ repository (crates/, resolved/, .singular/)
+    Init {
+        /// Directory path for the new DMZ repository
+        path: PathBuf,
+    },
 }
 
 fn main() {
@@ -64,7 +87,7 @@ fn main() {
                         eprintln!("singular: failed to save {}: {e:?}", cli.db.display());
                         std::process::exit(1);
                     }
-                    eprintln!(
+                    println!(
                         "singular: ingested={ingested} skipped={skipped} assets={} projections={}",
                         snap.assets.len(),
                         snap.projections.len()
@@ -88,11 +111,11 @@ fn main() {
         }
         Commands::Status => {
             if !cli.db.exists() {
-                eprintln!("singular: no index at {}", cli.db.display());
+                println!("singular: no index at {}", cli.db.display());
                 return;
             }
             match load_snapshot(&cli.db) {
-                Ok(snap) => eprintln!(
+                Ok(snap) => println!(
                     "singular: db={} assets={} projections={} concepts={} edges={} blackboard={}",
                     cli.db.display(),
                     snap.assets.len(),
@@ -142,7 +165,7 @@ fn main() {
                 std::process::exit(1);
             }
             let mode = if rw { "rw" } else { "ro" };
-            eprintln!("singular: mounted {alias} ({mode}) -> {norm_path} in {}", cfg_path.display());
+            println!("singular: mounted {alias} ({mode}) -> {norm_path} in {}", cfg_path.display());
         }
         Commands::Mounts => {
             let cwd = std::env::current_dir().unwrap_or_else(|e| {
@@ -157,7 +180,7 @@ fn main() {
                     std::process::exit(1);
                 });
             if mounts.is_empty() {
-                eprintln!("singular: no mounts configured");
+                println!("singular: no mounts configured");
                 return;
             }
             for entry in mounts.values() {

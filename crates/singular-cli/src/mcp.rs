@@ -12,7 +12,7 @@ use singular_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
 use singular_core_verified::tokens::TokenKind;
 use singular_rs::blackboard::{retrieve_context_filtered, BlackboardEntry};
 use singular_rs::hydrate::{hydrate_span_bounds, HydrateError, DEFAULT_MAX_HYDRATE_BYTES};
-use singular_rs::ingest::ingest_markdown_or_code;
+use singular_rs::ingest::{ingest_markdown_or_code, ingest_yaml};
 use singular_rs::lattice_index::{ConceptLatticeIndex, ConceptNode};
 use singular_rs::persist::{
     content_hash_64, load_snapshot, load_snapshot_readonly, save_snapshot, IndexSnapshot,
@@ -149,6 +149,20 @@ pub(crate) fn ingest_single_file_into_snapshot(
             })
             .map_err(|e| format!("{e:?}"))?;
         vec![proj_id]
+    } else if file_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
+    {
+        let text = String::from_utf8_lossy(bytes);
+        ingest_yaml(
+            &mut store,
+            asset_id,
+            uri.clone(),
+            1,
+            &text,
+            &mut next_proj_id,
+        )
+        .map_err(|e| format!("{e:?}"))?
     } else {
         let text = String::from_utf8_lossy(bytes);
         ingest_markdown_or_code(
@@ -1095,6 +1109,211 @@ pub(crate) fn handle_federated_tool_call(
                 "edges_len": cache.snap.edges.len(),
             }))
         }
+        "singular_concepts" => {
+            let query = args.get("query").and_then(Value::as_str);
+            let q_lower = query.map(str::to_ascii_lowercase);
+            let concept_node_id = args
+                .get("concept_node_id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let asset_id = args.get("asset_id").and_then(Value::as_u64);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(20)
+                .clamp(1, 100);
+            let sel = parse_target_selection(args)?;
+            fed.refresh_mounts()?;
+            let (aliases, strict) = collect_target_aliases(fed, &sel)?;
+
+            let mut concepts_out = Vec::new();
+            let mut unlinked_blackboard = Vec::new();
+            let mut skipped_mounts = Vec::new();
+            let mut total_concepts = 0usize;
+            let mut total_blackboard = 0usize;
+
+            for alias in aliases {
+                let repo = repo_mut(fed, &alias)?;
+                if let Err(err) = repo.ensure_loaded() {
+                    if !strict && !repo.db_path.exists() {
+                        skipped_mounts.push(alias);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if repo.alias == "local" {
+                    let db_path = repo.db_path.clone();
+                    crate::sync::sync_dirty_assets(
+                        &mut repo.cache,
+                        &db_path,
+                        Duration::from_millis(500),
+                    )?;
+                }
+
+                let mut effective_concept_id = concept_node_id;
+                let mut effective_asset_id = asset_id;
+                if let Some(uri) = &sel.parsed_ref {
+                    match resolve_uri(uri, &repo.cache.store, &repo.cache.snap, None)? {
+                        ResolvedTarget::Concept { node_id, .. } => {
+                            effective_concept_id = Some(node_id);
+                        }
+                        ResolvedTarget::Projection { asset_id: aid, .. } => {
+                            effective_asset_id = Some(aid);
+                        }
+                    }
+                }
+
+                total_concepts += repo.cache.snap.concept_nodes.len();
+                total_blackboard += repo.cache.snap.blackboard.len();
+
+                for (node, gist) in repo.cache.snap.concept_nodes.values() {
+                    if concepts_out.len() >= limit {
+                        break;
+                    }
+                    if let Some(cid) = effective_concept_id {
+                        if node.node_id != cid {
+                            continue;
+                        }
+                    }
+
+                    let mut upward_edges = Vec::new();
+                    let mut evidence_set = std::collections::BTreeSet::new();
+                    for (src, dst_id, role) in &repo.cache.snap.edges {
+                        if *dst_id != node.node_id {
+                            continue;
+                        }
+                        let edge_json = match *src {
+                            NodeRefCore::Projection {
+                                proj_id,
+                                is_only_opaque,
+                            } => {
+                                evidence_set.insert(proj_id);
+                                json!({
+                                    "source_type": "projection",
+                                    "source_id": proj_id,
+                                    "is_only_opaque": is_only_opaque,
+                                    "target_node_id": dst_id,
+                                    "role": format!("{role:?}"),
+                                })
+                            }
+                            NodeRefCore::Concept { node_id: src_id, rank } => json!({
+                                "source_type": "concept",
+                                "source_id": src_id,
+                                "source_rank": rank,
+                                "target_node_id": dst_id,
+                                "role": format!("{role:?}"),
+                            }),
+                        };
+                        upward_edges.push(edge_json);
+                    }
+
+                    let mut notes = Vec::new();
+                    for entry in &repo.cache.snap.blackboard {
+                        if entry.concept_node_id != Some(node.node_id) {
+                            continue;
+                        }
+                        if let Some(aid) = effective_asset_id {
+                            if entry.asset_id != Some(aid) {
+                                continue;
+                            }
+                        }
+                        for &pid in &entry.evidence_proj_ids {
+                            evidence_set.insert(pid);
+                        }
+                        notes.push(json!({
+                            "author": entry.author,
+                            "asset_id": entry.asset_id,
+                            "summary": entry.summary,
+                            "evidence_proj_ids": entry.evidence_proj_ids,
+                        }));
+                    }
+
+                    if let Some(aid) = effective_asset_id {
+                        let has_asset_evidence = evidence_set.iter().any(|pid| {
+                            repo.cache
+                                .store
+                                .projection(*pid)
+                                .is_some_and(|p| p.asset_id == aid)
+                        });
+                        if notes.is_empty() && !has_asset_evidence {
+                            continue;
+                        }
+                    }
+
+                    if let Some(q) = &q_lower {
+                        let note_matches = notes.iter().any(|n| {
+                            n["summary"]
+                                .as_str()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains(q))
+                                || n["author"]
+                                    .as_str()
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(q))
+                        });
+                        let matches = node.label.to_ascii_lowercase().contains(q)
+                            || gist.to_ascii_lowercase().contains(q)
+                            || note_matches;
+                        if !matches {
+                            continue;
+                        }
+                    }
+
+                    let evidence_proj_ids: Vec<u32> = evidence_set.into_iter().collect();
+                    concepts_out.push(json!({
+                        "node_id": node.node_id,
+                        "rank": node.rank,
+                        "label": node.label,
+                        "gist": gist,
+                        "repo": repo.alias,
+                        "ref": format_concept_ref(&repo.alias, &node.label),
+                        "evidence_proj_ids": evidence_proj_ids,
+                        "upward_edges": upward_edges,
+                        "blackboard_notes": notes,
+                    }));
+                }
+
+                for entry in &repo.cache.snap.blackboard {
+                    if unlinked_blackboard.len() >= limit {
+                        break;
+                    }
+                    if entry.concept_node_id.is_some() {
+                        continue;
+                    }
+                    if let Some(aid) = effective_asset_id {
+                        if entry.asset_id != Some(aid) {
+                            continue;
+                        }
+                    }
+                    if let Some(q) = &q_lower {
+                        if !entry.summary.to_ascii_lowercase().contains(q)
+                            && !entry.author.to_ascii_lowercase().contains(q)
+                        {
+                            continue;
+                        }
+                    }
+                    unlinked_blackboard.push(json!({
+                        "author": entry.author,
+                        "asset_id": entry.asset_id,
+                        "repo": repo.alias,
+                        "summary": entry.summary,
+                        "evidence_proj_ids": entry.evidence_proj_ids,
+                    }));
+                }
+            }
+
+            let mut out = json!({
+                "concepts": concepts_out,
+                "unlinked_blackboard": unlinked_blackboard,
+                "total_concepts": total_concepts,
+                "total_blackboard": total_blackboard,
+            });
+            if !skipped_mounts.is_empty() {
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("skipped_mounts".to_string(), json!(skipped_mounts));
+                }
+            }
+            Ok(out)
+        }
         "singular_report" => {
             let target = args
                 .get("target")
@@ -1269,6 +1488,23 @@ fn tools_list_json() -> Value {
                         }
                     },
                     "required": ["summary"]
+                }
+            },
+            {
+                "name": "singular_concepts",
+                "description": "Inspect full ConceptNode gists, upward edges, evidence_proj_ids, and blackboard notes",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional case-insensitive substring filter over concept label, gist, or blackboard summary" },
+                        "concept_node_id": { "type": "integer", "minimum": 1, "description": "Optional ConceptNode ID filter" },
+                        "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
+                        "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
+                        "include_mounts": { "type": "boolean", "description": "When true, inspect 'local' and all mounted repositories" },
+                        "ref": { "type": "string", "description": "Optional singular://<repo>/@concept/<label> or file URI filter" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum concepts/notes to return (default 20)" }
+                    },
+                    "required": []
                 }
             },
             {

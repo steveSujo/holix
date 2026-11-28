@@ -38,6 +38,7 @@ Follow this order on any workspace or mounted dependency:
 | `singular_unfold` | `query`, `requested_depth`, `max_token_budget`, `repo`, `include_mounts`, `ref` | Budget-capped deeper folded layers across local or mounted repos. |
 | `singular_hydrate` | `ref` or `proj_id`, `repo`, `discovery_mode` (`false`), `max_bytes` | Lazy disk read of an exact verified span with `ref` self-healing. |
 | `singular_annotate` | `summary`, `asset_id`, `concept_node_id`, `evidence_proj_ids` | Write validated notes or upward links to the local blackboard. |
+| `singular_concepts` | `query`, `concept_node_id`, `repo`, `include_mounts`, `ref`, `limit` | Inspect full ConceptNode gists, upward edges, evidence IDs, and blackboard notes. |
 | `singular_report` | `target`, `body`, `title`, `reported_from`, `status`, `repo`, `id` | Write and auto-ingest a DMZ Markdown report into a `--rw` mount. |
 
 ## Operating Rules
