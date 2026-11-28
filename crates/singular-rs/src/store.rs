@@ -14,13 +14,14 @@ pub enum StoreError {
     InvalidProjectionTokens,
 }
 
-/// Index-only asset metadata record storing `payload_len` without copying raw bytes.
+/// Index-only asset metadata record storing `payload_len` and `mtime_ms` without copying raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRecord {
     pub asset_id: u64,
     pub modality: Modality,
     pub payload_len: u64,
     pub uri: String,
+    pub mtime_ms: u64,
 }
 
 /// Multi-layer folded token projection anchored to a validated asset coordinate.
@@ -198,6 +199,7 @@ mod tests {
                 modality: Modality::Text,
                 payload_len: 100,
                 uri: "docs/spec.md".to_string(),
+                mtime_ms: 0,
             })
             .unwrap();
 

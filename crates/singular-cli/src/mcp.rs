@@ -1,6 +1,6 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,7 +62,7 @@ fn err_resp(id: Value, code: i32, message: impl Into<String>) -> JsonRpcResponse
     }
 }
 
-fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+pub(crate) fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if path.is_file() {
         out.push(path.to_path_buf());
         return Ok(());
@@ -82,19 +82,102 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Ingests one already-read file into `snap`, assigning `forced_asset_id` or a fresh ID.
+pub(crate) fn ingest_single_file_into_snapshot(
+    snap: &mut IndexSnapshot,
+    file_path: &Path,
+    forced_asset_id: Option<u64>,
+    bytes: &[u8],
+    mtime_ms: u64,
+) -> Result<(), String> {
+    let uri = file_path.to_string_lossy().replace('\\', "/");
+    let hash = content_hash_64(bytes);
+    let (mut store, _, _, mut next_proj_id) = snap.restore().map_err(|e| format!("{e:?}"))?;
+    let next_asset_id = snap.assets.keys().copied().max().unwrap_or(0).saturating_add(1);
+    let asset_id = forced_asset_id.unwrap_or(next_asset_id);
+
+    let is_pdf = file_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+
+    let new_ids = if is_pdf {
+        store
+            .register_asset(AssetRecord {
+                asset_id,
+                modality: Modality::Pdf,
+                payload_len: bytes.len() as u64,
+                uri: uri.clone(),
+                mtime_ms,
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        let proj_id = next_proj_id;
+        let kind = if singular_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
+            TokenKind::Semantic
+        } else {
+            TokenKind::OpaqueTransport
+        };
+        store
+            .insert_projection(FoldedProjection {
+                id: proj_id,
+                asset_id,
+                modality: Modality::Pdf,
+                extractor_id: 2,
+                coord: Coordinate::BinarySpan {
+                    byte_offset: 0,
+                    length: bytes.len() as u64,
+                },
+                layer_tokens: vec![16],
+                kinds: vec![kind],
+                label: format!(
+                    "pdf:{} ({} bytes)",
+                    file_path.file_name().and_then(|n| n.to_str()).unwrap_or("doc.pdf"),
+                    bytes.len()
+                ),
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        vec![proj_id]
+    } else {
+        let text = String::from_utf8_lossy(bytes);
+        ingest_markdown_or_code(
+            &mut store,
+            asset_id,
+            uri.clone(),
+            Modality::Text,
+            1,
+            &text,
+            &mut next_proj_id,
+        )
+        .map_err(|e| format!("{e:?}"))?
+    };
+
+    if let Some(mut asset) = store.asset(asset_id).cloned() {
+        asset.mtime_ms = mtime_ms;
+        snap.assets.insert(asset_id, (asset, hash));
+    }
+    for pid in new_ids {
+        if let Some(proj) = store.projection(pid) {
+            snap.projections.insert(pid, proj.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Ingests a file or directory into `snap`, skipping unchanged content hashes.
 pub fn ingest_path_into_snapshot(snap: &mut IndexSnapshot, target: &Path) -> Result<(usize, usize), String> {
+    if target.is_dir() {
+        if let Ok(norm_root) = crate::registry::normalize_mount_path(target) {
+            snap.roots.insert(norm_root);
+        }
+    }
     let mut files = Vec::new();
     collect_files(target, &mut files).map_err(|e| e.to_string())?;
     files.sort();
 
-    let (mut store, _, _, mut next_proj_id) = snap.restore().map_err(|e| format!("{e:?}"))?;
-    let mut next_asset_id = snap.assets.keys().copied().max().unwrap_or(0).saturating_add(1);
     let mut ingested = 0usize;
     let mut skipped = 0usize;
 
     for file_path in files {
-        let uri = file_path.to_string_lossy().into_owned();
+        let uri = file_path.to_string_lossy().replace('\\', "/");
         let bytes = std::fs::read(&file_path).map_err(|e| e.to_string())?;
         if bytes.is_empty() {
             continue;
@@ -112,79 +195,10 @@ pub fn ingest_path_into_snapshot(snap: &mut IndexSnapshot, target: &Path) -> Res
                 continue;
             }
             snap.drop_asset(aid);
-            let (rebuilt_store, _, _, np) = snap.restore().map_err(|e| format!("{e:?}"))?;
-            store = rebuilt_store;
-            next_proj_id = np;
         }
 
-        let asset_id = existing_id.unwrap_or_else(|| {
-            let id = next_asset_id;
-            next_asset_id = next_asset_id.saturating_add(1);
-            id
-        });
-
-        let is_pdf = file_path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-
-        let new_ids = if is_pdf {
-            store
-                .register_asset(AssetRecord {
-                    asset_id,
-                    modality: Modality::Pdf,
-                    payload_len: bytes.len() as u64,
-                    uri: uri.clone(),
-                })
-                .map_err(|e| format!("{e:?}"))?;
-            let proj_id = next_proj_id;
-            next_proj_id = next_proj_id.saturating_add(1);
-            let kind = if singular_core_verified::pdf::pdf_bounds::has_pdf_header(&bytes) {
-                TokenKind::Semantic
-            } else {
-                TokenKind::OpaqueTransport
-            };
-            store
-                .insert_projection(FoldedProjection {
-                    id: proj_id,
-                    asset_id,
-                    modality: Modality::Pdf,
-                    extractor_id: 2,
-                    coord: Coordinate::BinarySpan {
-                        byte_offset: 0,
-                        length: bytes.len() as u64,
-                    },
-                    layer_tokens: vec![16],
-                    kinds: vec![kind],
-                    label: format!(
-                        "pdf:{} ({} bytes)",
-                        file_path.file_name().and_then(|n| n.to_str()).unwrap_or("doc.pdf"),
-                        bytes.len()
-                    ),
-                })
-                .map_err(|e| format!("{e:?}"))?;
-            vec![proj_id]
-        } else {
-            let text = String::from_utf8_lossy(&bytes);
-            ingest_markdown_or_code(
-                &mut store,
-                asset_id,
-                uri.clone(),
-                Modality::Text,
-                1,
-                &text,
-                &mut next_proj_id,
-            )
-            .map_err(|e| format!("{e:?}"))?
-        };
-
-        if let Some(asset) = store.asset(asset_id) {
-            snap.assets.insert(asset_id, (asset.clone(), hash));
-        }
-        for pid in new_ids {
-            if let Some(proj) = store.projection(pid) {
-                snap.projections.insert(pid, proj.clone());
-            }
-        }
+        let mtime_ms = crate::sync::file_mtime_ms(&file_path);
+        ingest_single_file_into_snapshot(snap, &file_path, existing_id, &bytes, mtime_ms)?;
         ingested += 1;
     }
 
@@ -202,12 +216,13 @@ fn load_or_default(db_path: &Path) -> Result<IndexSnapshot, String> {
 type DbStamp = (Option<SystemTime>, Option<SystemTime>);
 
 #[derive(Default)]
-struct ServeCache {
+pub(crate) struct ServeCache {
     loaded: bool,
     stamp: Option<DbStamp>,
-    snap: IndexSnapshot,
-    store: IndexStore,
-    lattice: ConceptLatticeIndex,
+    pub(crate) last_sync: Option<Instant>,
+    pub(crate) snap: IndexSnapshot,
+    pub(crate) store: IndexStore,
+    pub(crate) lattice: ConceptLatticeIndex,
 }
 
 fn db_stamp(db_path: &Path) -> DbStamp {
@@ -232,7 +247,7 @@ impl ServeCache {
         Ok(())
     }
 
-    fn refresh_after_save(&mut self, db_path: &Path) -> Result<(), String> {
+    pub(crate) fn refresh_after_save(&mut self, db_path: &Path) -> Result<(), String> {
         let (store, lattice, _, _) = self.snap.restore().map_err(|e| format!("{e:?}"))?;
         self.store = store;
         self.lattice = lattice;
@@ -272,7 +287,7 @@ fn projection_item_json(store: &IndexStore, p: &FoldedProjection, extra_unfolded
     obj
 }
 
-fn handle_tool_call(
+pub(crate) fn handle_tool_call(
     db_path: &Path,
     cache: &mut ServeCache,
     name: &str,
@@ -304,6 +319,7 @@ fn handle_tool_call(
             let asset_id = args.get("asset_id").and_then(Value::as_u64);
             let query = args.get("query").and_then(Value::as_str);
             cache.ensure_loaded(db_path)?;
+            crate::sync::sync_dirty_assets(cache, db_path, Duration::from_millis(500))?;
             let bundle = retrieve_context_filtered(
                 &cache.store,
                 RetrievalQueryCore {
@@ -347,6 +363,7 @@ fn handle_tool_call(
                 .unwrap_or(1024);
             let query = args.get("query").and_then(Value::as_str);
             cache.ensure_loaded(db_path)?;
+            crate::sync::sync_dirty_assets(cache, db_path, Duration::from_millis(500))?;
             let bundle = retrieve_context_filtered(
                 &cache.store,
                 RetrievalQueryCore {
@@ -389,6 +406,16 @@ fn handle_tool_call(
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_MAX_HYDRATE_BYTES);
             cache.ensure_loaded(db_path)?;
+            let target_asset_id = cache
+                .store
+                .projection(proj_id)
+                .map(|p| p.asset_id)
+                .ok_or_else(|| "unknown proj_id".to_string())?;
+            if crate::sync::sync_single_asset(cache, db_path, target_asset_id)? {
+                return Err(format!(
+                    "StaleProjectionReindexed: asset {target_asset_id} changed on disk and was re-indexed; re-run singular_discover"
+                ));
+            }
             let proj = cache
                 .store
                 .projection(proj_id)

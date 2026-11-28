@@ -1,0 +1,306 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use singular_rs::persist::{content_hash_64, save_snapshot};
+
+use crate::mcp::{collect_files, ingest_single_file_into_snapshot, ServeCache};
+
+/// Returns file modification time in milliseconds since `UNIX_EPOCH` (`0` on error).
+pub fn file_mtime_ms(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Lazily stats tracked assets and walks `roots` on the local workspace, re-indexing only changed/new/deleted files.
+pub fn sync_dirty_assets(
+    cache: &mut ServeCache,
+    db_path: &Path,
+    cooldown: Duration,
+) -> Result<bool, String> {
+    if !cooldown.is_zero() {
+        if let Some(last) = cache.last_sync {
+            if last.elapsed() < cooldown {
+                return Ok(false);
+            }
+        }
+    }
+    cache.last_sync = Some(Instant::now());
+
+    let tracked: Vec<(u64, String, u64, u64, u64)> = cache
+        .snap
+        .assets
+        .iter()
+        .map(|(&aid, (a, hash))| (aid, a.uri.clone(), a.mtime_ms, a.payload_len, *hash))
+        .collect();
+
+    let mut dirty = false;
+    let mut tracked_uris: HashSet<String> = HashSet::with_capacity(tracked.len());
+
+    for (aid, uri, old_mtime, old_len, old_hash) in tracked {
+        let p = Path::new(&uri);
+        let meta = match std::fs::metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cache.snap.drop_asset(aid);
+                dirty = true;
+                continue;
+            }
+            Err(_) => {
+                tracked_uris.insert(uri);
+                continue;
+            }
+        };
+
+        let cur_len = meta.len();
+        let cur_mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+
+        if cur_mtime == old_mtime && cur_len == old_len {
+            tracked_uris.insert(uri);
+            continue;
+        }
+
+        let bytes = match std::fs::read(p) {
+            Ok(b) => b,
+            Err(_) => {
+                tracked_uris.insert(uri);
+                continue;
+            }
+        };
+        if bytes.is_empty() {
+            cache.snap.drop_asset(aid);
+            dirty = true;
+            continue;
+        }
+
+        let cur_hash = content_hash_64(&bytes);
+        if cur_hash == old_hash {
+            if let Some((rec, _)) = cache.snap.assets.get_mut(&aid) {
+                rec.mtime_ms = cur_mtime;
+            }
+            dirty = true;
+            tracked_uris.insert(uri);
+        } else {
+            cache.snap.drop_asset(aid);
+            ingest_single_file_into_snapshot(&mut cache.snap, p, Some(aid), &bytes, cur_mtime)?;
+            dirty = true;
+            tracked_uris.insert(uri);
+        }
+    }
+
+    let roots: Vec<String> = cache.snap.roots.iter().cloned().collect();
+    for root in roots {
+        let root_path = Path::new(&root);
+        if !root_path.is_dir() {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        if collect_files(root_path, &mut files).is_err() {
+            continue;
+        }
+        files.sort();
+        for file_path in files {
+            let uri = file_path.to_string_lossy().replace('\\', "/");
+            if tracked_uris.contains(&uri) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file_path) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let mtime_ms = file_mtime_ms(&file_path);
+            ingest_single_file_into_snapshot(&mut cache.snap, &file_path, None, &bytes, mtime_ms)?;
+            tracked_uris.insert(uri);
+            dirty = true;
+        }
+    }
+
+    if dirty {
+        save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+        cache.refresh_after_save(db_path)?;
+    }
+
+    Ok(dirty)
+}
+
+/// Stats a single `asset_id` before hydration, returning `Ok(true)` if the file changed or vanished.
+pub fn sync_single_asset(
+    cache: &mut ServeCache,
+    db_path: &Path,
+    asset_id: u64,
+) -> Result<bool, String> {
+    let Some((uri, old_mtime, old_len, old_hash)) = cache
+        .snap
+        .assets
+        .get(&asset_id)
+        .map(|(a, h)| (a.uri.clone(), a.mtime_ms, a.payload_len, *h))
+    else {
+        return Ok(false);
+    };
+
+    let p = Path::new(&uri);
+    let meta = match std::fs::metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            cache.snap.drop_asset(asset_id);
+            save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+            cache.refresh_after_save(db_path)?;
+            return Ok(true);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let cur_len = meta.len();
+    let cur_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+
+    if cur_mtime == old_mtime && cur_len == old_len {
+        return Ok(false);
+    }
+
+    let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        cache.snap.drop_asset(asset_id);
+        save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+        cache.refresh_after_save(db_path)?;
+        return Ok(true);
+    }
+
+    let cur_hash = content_hash_64(&bytes);
+    if cur_hash == old_hash {
+        if let Some((rec, _)) = cache.snap.assets.get_mut(&asset_id) {
+            rec.mtime_ms = cur_mtime;
+        }
+        save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+        cache.refresh_after_save(db_path)?;
+        return Ok(false);
+    }
+
+    cache.snap.drop_asset(asset_id);
+    ingest_single_file_into_snapshot(&mut cache.snap, p, Some(asset_id), &bytes, cur_mtime)?;
+    save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
+    cache.refresh_after_save(db_path)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::sync_dirty_assets;
+    use crate::mcp::{handle_tool_call, ingest_path_into_snapshot, ServeCache};
+    use singular_rs::persist::save_snapshot;
+
+    #[test]
+    fn discover_auto_syncs_edited_and_deleted_files() {
+        let base = std::env::temp_dir().join("singular_m8_sync_discover_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file_a = src_dir.join("a.rs");
+        let file_b = src_dir.join("b.rs");
+        std::fs::write(&file_a, "pub fn alpha_old() -> u32 { 1 }\n").unwrap();
+        std::fs::write(&file_b, "pub fn beta_keep() -> u32 { 2 }\n").unwrap();
+
+        let db_path = base.join(".singular").join("index.db");
+        let mut cache = ServeCache::default();
+        let (ingested, _) = ingest_path_into_snapshot(&mut cache.snap, &src_dir).unwrap();
+        assert_eq!(ingested, 2);
+        save_snapshot(&db_path, &cache.snap).unwrap();
+        cache.refresh_after_save(&db_path).unwrap();
+
+        // Edit file_a and delete file_b on disk without calling singular_ingest.
+        std::fs::write(&file_a, "pub fn alpha_new() -> u32 { 99 }\n").unwrap();
+        std::fs::remove_file(&file_b).unwrap();
+
+        let changed = sync_dirty_assets(&mut cache, &db_path, Duration::ZERO).unwrap();
+        assert!(changed);
+
+        let res = handle_tool_call(
+            &db_path,
+            &mut cache,
+            "singular_discover",
+            &json!({ "query": "alpha_new", "max_token_budget": 256 }),
+        )
+        .unwrap();
+        let projs = res["projections"].as_array().unwrap();
+        assert_eq!(projs.len(), 1);
+        assert!(projs[0]["label"].as_str().unwrap().contains("alpha_new"));
+
+        let deleted = handle_tool_call(
+            &db_path,
+            &mut cache,
+            "singular_discover",
+            &json!({ "query": "beta_keep", "max_token_budget": 256 }),
+        )
+        .unwrap();
+        assert_eq!(deleted["projections"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hydrate_returns_stale_projection_reindexed_on_disk_edit() {
+        let base = std::env::temp_dir().join("singular_m8_sync_hydrate_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file_a = base.join("lib.rs");
+        std::fs::write(&file_a, "pub fn old_sig() {}\n").unwrap();
+
+        let db_path = base.join(".singular").join("index.db");
+        let mut cache = ServeCache::default();
+        ingest_path_into_snapshot(&mut cache.snap, &file_a).unwrap();
+        save_snapshot(&db_path, &cache.snap).unwrap();
+        cache.refresh_after_save(&db_path).unwrap();
+
+        let disc = handle_tool_call(
+            &db_path,
+            &mut cache,
+            "singular_discover",
+            &json!({ "query": "old_sig", "max_token_budget": 256 }),
+        )
+        .unwrap();
+        let proj_id = disc["projections"][0]["proj_id"].as_u64().unwrap();
+
+        // Modify file on disk (same or different length) without re-ingesting.
+        std::fs::write(&file_a, "pub fn new_sig() {}\n").unwrap();
+
+        let err = handle_tool_call(
+            &db_path,
+            &mut cache,
+            "singular_hydrate",
+            &json!({ "proj_id": proj_id }),
+        )
+        .unwrap_err();
+        assert!(err.contains("StaleProjectionReindexed"), "got: {err}");
+
+        // Re-discover now sees new_sig.
+        let disc2 = handle_tool_call(
+            &db_path,
+            &mut cache,
+            "singular_discover",
+            &json!({ "query": "new_sig", "max_token_budget": 256 }),
+        )
+        .unwrap();
+        assert_eq!(disc2["projections"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

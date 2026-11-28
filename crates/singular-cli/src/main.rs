@@ -1,6 +1,7 @@
 mod mcp;
 mod registry;
 mod skill;
+mod sync;
 
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;

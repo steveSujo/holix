@@ -167,6 +167,7 @@ mod tests {
                 modality: Modality::Text,
                 payload_len: 64,
                 uri: "src/lib.rs".to_string(),
+                mtime_ms: 0,
             })
             .unwrap();
         store

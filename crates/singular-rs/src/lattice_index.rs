@@ -154,6 +154,7 @@ mod tests {
                 modality: Modality::Text,
                 payload_len: 50,
                 uri: "a.md".to_string(),
+                mtime_ms: 0,
             })
             .unwrap();
         store
@@ -162,6 +163,7 @@ mod tests {
                 modality: Modality::Pdf,
                 payload_len: 50,
                 uri: "b.pdf".to_string(),
+                mtime_ms: 0,
             })
             .unwrap();
         store

@@ -228,6 +228,7 @@ mod tests {
                     modality: Modality::Text,
                     payload_len: 5,
                     uri: "lib.rs".to_string(),
+                    mtime_ms: 0,
                 },
                 content_hash_64(b"fn f()"),
             ),

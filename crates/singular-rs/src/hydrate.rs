@@ -171,6 +171,7 @@ mod tests {
                 modality: Modality::Text,
                 payload_len: payload.len() as u64,
                 uri: tmp.to_string_lossy().into_owned(),
+                mtime_ms: 0,
             })
             .unwrap();
         store

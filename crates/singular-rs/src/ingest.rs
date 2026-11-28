@@ -73,6 +73,7 @@ pub fn ingest_markdown_or_code(
         modality,
         payload_len: text.len() as u64,
         uri,
+        mtime_ms: 0,
     })?;
 
     let mut ids = Vec::new();
@@ -150,6 +151,7 @@ where
         modality: Modality::Pdf,
         payload_len: bytes.len() as u64,
         uri,
+        mtime_ms: 0,
     })?;
 
     let mut ids = Vec::with_capacity(regions.len());
@@ -232,6 +234,7 @@ pub fn ingest_tree_sitter_ast(
         modality: Modality::Text,
         payload_len: text.len() as u64,
         uri,
+        mtime_ms: 0,
     })?;
 
     let root = tree.root_node();

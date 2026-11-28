@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use singular_core_verified::coords::{BoundingBox, Coordinate, Modality};
@@ -69,6 +69,7 @@ pub struct IndexSnapshot {
     pub concept_nodes: BTreeMap<u32, (ConceptNode, String)>,
     pub edges: Vec<(NodeRefCore, u32, EdgeRole)>,
     pub blackboard: Vec<BlackboardEntry>,
+    pub roots: BTreeSet<String>,
 }
 
 impl IndexSnapshot {
@@ -298,7 +299,11 @@ pub mod sqlite_db {
                  uri TEXT NOT NULL,
                  content_hash TEXT NOT NULL,
                  payload_len INTEGER NOT NULL,
-                 modality TEXT NOT NULL
+                 modality TEXT NOT NULL,
+                 mtime_ms INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS roots (
+                 path TEXT PRIMARY KEY
              );
              CREATE TABLE IF NOT EXISTS projections (
                  proj_id INTEGER PRIMARY KEY,
@@ -344,6 +349,10 @@ pub mod sqlite_db {
             "ALTER TABLE projections ADD COLUMN label TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN mtime_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(conn)
     }
 
@@ -357,19 +366,26 @@ pub mod sqlite_db {
              DELETE FROM concept_nodes;
              DELETE FROM folded_layers;
              DELETE FROM projections;
-             DELETE FROM assets;",
+             DELETE FROM assets;
+             DELETE FROM roots;",
         )
         .map_err(map_sql)?;
 
+        for root in &snap.roots {
+            tx.execute("INSERT INTO roots (path) VALUES (?1)", params![root])
+                .map_err(map_sql)?;
+        }
+
         for (asset, hash) in snap.assets.values() {
             tx.execute(
-                "INSERT INTO assets (asset_id, uri, content_hash, payload_len, modality) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO assets (asset_id, uri, content_hash, payload_len, modality, mtime_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     i64::try_from(asset.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
                     asset.uri,
                     format!("{hash:016x}"),
                     i64::try_from(asset.payload_len).map_err(|_| PersistError::CorruptSchema("payload_len overflow".into()))?,
                     modality_to_str(asset.modality),
+                    i64::try_from(asset.mtime_ms).map_err(|_| PersistError::CorruptSchema("mtime_ms overflow".into()))?,
                 ],
             )
             .map_err(map_sql)?;
@@ -479,13 +495,49 @@ pub mod sqlite_db {
         read_snapshot_from_conn(&conn)
     }
 
+    fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, PersistError> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(map_sql)?;
+        let mut rows = stmt.query([]).map_err(map_sql)?;
+        while let Some(row) = rows.next().map_err(map_sql)? {
+            let name: String = row.get(1).map_err(map_sql)?;
+            if name == col {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn read_snapshot_from_conn(conn: &Connection) -> Result<IndexSnapshot, PersistError> {
         let mut snap = IndexSnapshot::default();
+        let has_mtime = has_column(conn, "assets", "mtime_ms")?;
+        let has_roots: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roots')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        if has_roots {
+            let mut stmt = conn
+                .prepare("SELECT path FROM roots ORDER BY path")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_sql)?;
+            for row in rows {
+                snap.roots.insert(row.map_err(map_sql)?);
+            }
+        }
 
         {
-            let mut stmt = conn
-                .prepare("SELECT asset_id, uri, content_hash, payload_len, modality FROM assets ORDER BY asset_id")
-                .map_err(map_sql)?;
+            let sql = if has_mtime {
+                "SELECT asset_id, uri, content_hash, payload_len, modality, mtime_ms FROM assets ORDER BY asset_id"
+            } else {
+                "SELECT asset_id, uri, content_hash, payload_len, modality, 0 FROM assets ORDER BY asset_id"
+            };
+            let mut stmt = conn.prepare(sql).map_err(map_sql)?;
             let rows = stmt
                 .query_map([], |row| {
                     let asset_id: i64 = row.get(0)?;
@@ -493,15 +545,17 @@ pub mod sqlite_db {
                     let hash_hex: String = row.get(2)?;
                     let payload_len: i64 = row.get(3)?;
                     let modality: String = row.get(4)?;
-                    Ok((asset_id, uri, hash_hex, payload_len, modality))
+                    let mtime_ms: i64 = row.get(5)?;
+                    Ok((asset_id, uri, hash_hex, payload_len, modality, mtime_ms))
                 })
                 .map_err(map_sql)?;
             for row in rows {
-                let (id, uri, hash_hex, len, mod_s) = row.map_err(map_sql)?;
+                let (id, uri, hash_hex, len, mod_s, mtime_i) = row.map_err(map_sql)?;
                 let asset_id = u64::try_from(id)
                     .map_err(|_| PersistError::CorruptSchema("negative asset_id".into()))?;
                 let payload_len = u64::try_from(len)
                     .map_err(|_| PersistError::CorruptSchema("negative payload_len".into()))?;
+                let mtime_ms = u64::try_from(mtime_i).unwrap_or(0);
                 let hash = u64::from_str_radix(&hash_hex, 16)
                     .map_err(|_| PersistError::CorruptSchema("bad content_hash".into()))?;
                 snap.assets.insert(
@@ -512,6 +566,7 @@ pub mod sqlite_db {
                             modality: str_to_modality(&mod_s)?,
                             payload_len,
                             uri,
+                            mtime_ms,
                         },
                         hash,
                     ),
@@ -710,14 +765,18 @@ pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistErr
     #[cfg(not(feature = "sqlite"))]
     {
         let mut out = String::new();
+        for root in &snap.roots {
+            out.push_str(&format!("R|{}\n", root.replace('\n', " ")));
+        }
         for (asset, hash) in snap.assets.values() {
             out.push_str(&format!(
-                "A|{}|{}|{}|{}|{:016x}\n",
+                "A|{}|{}|{}|{}|{:016x}|{}\n",
                 asset.asset_id,
                 modality_to_str(asset.modality),
                 asset.payload_len,
                 asset.uri.replace('\n', " "),
-                hash
+                hash,
+                asset.mtime_ms
             ));
         }
         for proj in snap.projections.values() {
@@ -774,11 +833,16 @@ pub fn load_snapshot_readonly(path: &Path) -> Result<IndexSnapshot, PersistError
 
 #[cfg(not(feature = "sqlite"))]
 fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
-        let mut snap = IndexSnapshot::default();
+    let text = std::fs::read_to_string(path).map_err(|e| PersistError::Io(e.to_string()))?;
+    let mut snap = IndexSnapshot::default();
         for line in text.lines() {
             let parts: Vec<&str> = line.split('|').collect();
             match parts.as_slice() {
-                ["A", id_s, mod_s, len_s, uri, hash_s] => {
+                ["R", root] => {
+                    snap.roots.insert((*root).to_string());
+                }
+                ["A", id_s, mod_s, len_s, uri, hash_s]
+                | ["A", id_s, mod_s, len_s, uri, hash_s, _] => {
                     let asset_id: u64 = id_s
                         .parse()
                         .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
@@ -787,6 +851,7 @@ fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
                         .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
                     let hash = u64::from_str_radix(hash_s, 16)
                         .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
+                    let mtime_ms: u64 = parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
                     snap.assets.insert(
                         asset_id,
                         (
@@ -795,12 +860,14 @@ fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
                                 modality: str_to_modality(mod_s)?,
                                 payload_len,
                                 uri: (*uri).to_string(),
+                                mtime_ms,
                             },
                             hash,
                         ),
                     );
                 }
-                ["P", pid_s, aid_s, mod_s, ext_s, coord_s, layers_s, kinds_s] => {
+                ["P", pid_s, aid_s, mod_s, ext_s, coord_s, layers_s, kinds_s]
+                | ["P", pid_s, aid_s, mod_s, ext_s, coord_s, layers_s, kinds_s, _] => {
                     let id: u32 = pid_s
                         .parse()
                         .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
@@ -831,7 +898,7 @@ fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
                             coord: decode_coord(coord_s)?,
                             layer_tokens,
                             kinds: decode_kinds(kinds_s)?,
-                            label: parts.get(7).copied().unwrap_or("").to_string(),
+                            label: parts.get(8).copied().unwrap_or("").to_string(),
                         },
                     );
                 }
@@ -861,6 +928,7 @@ mod tests {
                     modality: Modality::Text,
                     payload_len: bytes.len() as u64,
                     uri: "src/main.rs".to_string(),
+                    mtime_ms: 1234,
                 },
                 hash,
             ),
