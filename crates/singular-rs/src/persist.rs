@@ -452,6 +452,34 @@ pub mod sqlite_db {
     /// Loads an `IndexSnapshot` from `.singular/index.db` in deterministic `BTreeMap` order.
     pub fn load_sqlite(path: &Path) -> Result<IndexSnapshot, PersistError> {
         let conn = open_configured(path)?;
+        read_snapshot_from_conn(&conn)
+    }
+
+    /// Opens an existing `.singular/index.db` read-only with `busy_timeout` and returns an empty snapshot if uninitialized.
+    pub fn load_sqlite_readonly(path: &Path) -> Result<IndexSnapshot, PersistError> {
+        let meta = std::fs::metadata(path).map_err(|e| PersistError::Io(e.to_string()))?;
+        if meta.len() == 0 {
+            return Ok(IndexSnapshot::default());
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).map_err(map_sql)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(map_sql)?;
+        let has_assets: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='assets')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        if !has_assets {
+            return Ok(IndexSnapshot::default());
+        }
+        read_snapshot_from_conn(&conn)
+    }
+
+    fn read_snapshot_from_conn(conn: &Connection) -> Result<IndexSnapshot, PersistError> {
         let mut snap = IndexSnapshot::default();
 
         {
@@ -728,7 +756,24 @@ pub fn load_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
     }
     #[cfg(not(feature = "sqlite"))]
     {
-        let text = std::fs::read_to_string(path).map_err(|e| PersistError::Io(e.to_string()))?;
+        load_text_snapshot(path)
+    }
+}
+
+/// Loads `IndexSnapshot` from `path` in read-only mode without creating or mutating tables.
+pub fn load_snapshot_readonly(path: &Path) -> Result<IndexSnapshot, PersistError> {
+    #[cfg(feature = "sqlite")]
+    {
+        sqlite_db::load_sqlite_readonly(path)
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        load_text_snapshot(path)
+    }
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
         let mut snap = IndexSnapshot::default();
         for line in text.lines() {
             let parts: Vec<&str> = line.split('|').collect();
@@ -794,7 +839,6 @@ pub fn load_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
             }
         }
         Ok(snap)
-    }
 }
 
 #[cfg(test)]
