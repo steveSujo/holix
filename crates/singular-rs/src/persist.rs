@@ -1,0 +1,844 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use singular_core_verified::coords::{BoundingBox, Coordinate, Modality};
+use singular_core_verified::lattice::{EdgeRole, NodeRefCore};
+use singular_core_verified::tokens::TokenKind;
+
+use crate::blackboard::{Blackboard, BlackboardEntry};
+use crate::lattice_index::{ConceptLatticeIndex, ConceptNode};
+use crate::store::{AssetRecord, FoldedProjection, IndexStore, StoreError};
+
+/// Deterministic 64-bit FNV-1a content hash for index-only change detection.
+pub fn content_hash_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Streaming FNV-1a hasher for large files so hydration checks never buffer entire files.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamingHash64 {
+    state: u64,
+}
+
+impl Default for StreamingHash64 {
+    fn default() -> Self {
+        Self {
+            state: 0xcbf29ce484222325,
+        }
+    }
+}
+
+impl StreamingHash64 {
+    pub fn update(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            self.state ^= u64::from(b);
+            self.state = self.state.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    pub fn finish(self) -> u64 {
+        self.state
+    }
+}
+
+/// Errors emitted when persisting or loading an index database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistError {
+    Io(String),
+    CorruptSchema(String),
+    Store(StoreError),
+    Sqlite(String),
+}
+
+impl From<StoreError> for PersistError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+/// Deterministic, index-only snapshot of assets, folded projections, lattice nodes/edges, and blackboard notes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IndexSnapshot {
+    pub assets: BTreeMap<u64, (AssetRecord, u64)>,
+    pub projections: BTreeMap<u32, FoldedProjection>,
+    pub concept_nodes: BTreeMap<u32, (ConceptNode, String)>,
+    pub edges: Vec<(NodeRefCore, u32, EdgeRole)>,
+    pub blackboard: Vec<BlackboardEntry>,
+}
+
+impl IndexSnapshot {
+    /// Returns `true` when `asset_id` already exists with identical `content_hash`.
+    pub fn is_unchanged(&self, asset_id: u64, content_hash: u64) -> bool {
+        matches!(self.assets.get(&asset_id), Some((_, h)) if *h == content_hash)
+    }
+
+    /// Atomically drops an asset's projections and projection-sourced edges before re-ingesting.
+    pub fn drop_asset(&mut self, asset_id: u64) {
+        self.assets.remove(&asset_id);
+        let removed_proj_ids: Vec<u32> = self
+            .projections
+            .iter()
+            .filter(|(_, p)| p.asset_id == asset_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for pid in &removed_proj_ids {
+            self.projections.remove(pid);
+        }
+        self.edges.retain(|(src, _, _)| match src {
+            NodeRefCore::Projection { proj_id, .. } => !removed_proj_ids.contains(proj_id),
+            NodeRefCore::Concept { .. } => true,
+        });
+    }
+
+    /// Rebuilds live `IndexStore`, `ConceptLatticeIndex`, and `Blackboard` instances with full validation.
+    pub fn restore(
+        &self,
+    ) -> Result<(IndexStore, ConceptLatticeIndex, Blackboard, u32), PersistError> {
+        let mut store = IndexStore::new();
+        for (asset, _) in self.assets.values() {
+            store.register_asset(asset.clone())?;
+        }
+        let mut max_proj_id = 0u32;
+        for proj in self.projections.values() {
+            max_proj_id = max_proj_id.max(proj.id);
+            store.insert_projection(proj.clone())?;
+        }
+
+        let mut lattice = ConceptLatticeIndex::new();
+        for (node, _) in self.concept_nodes.values() {
+            lattice
+                .add_node(node.clone())
+                .map_err(|e| PersistError::CorruptSchema(format!("lattice node: {e:?}")))?;
+        }
+        for &(src, dst, role) in &self.edges {
+            lattice
+                .add_upward_edge(src, dst, role)
+                .map_err(|e| PersistError::CorruptSchema(format!("lattice edge: {e:?}")))?;
+        }
+
+        let mut bb = Blackboard::new();
+        for entry in &self.blackboard {
+            bb.post(entry.clone());
+        }
+
+        Ok((store, lattice, bb, max_proj_id.saturating_add(1)))
+    }
+}
+
+pub fn modality_to_str(m: Modality) -> &'static str {
+    match m {
+        Modality::Text => "text",
+        Modality::Pdf => "pdf",
+        Modality::Audio => "audio",
+        Modality::Video => "video",
+        Modality::Binary => "binary",
+    }
+}
+
+pub fn str_to_modality(s: &str) -> Result<Modality, PersistError> {
+    match s {
+        "text" => Ok(Modality::Text),
+        "pdf" => Ok(Modality::Pdf),
+        "audio" => Ok(Modality::Audio),
+        "video" => Ok(Modality::Video),
+        "binary" => Ok(Modality::Binary),
+        other => Err(PersistError::CorruptSchema(format!(
+            "unknown modality: {other}"
+        ))),
+    }
+}
+
+pub fn encode_coord(c: Coordinate) -> String {
+    match c {
+        Coordinate::TextRange {
+            start_char,
+            end_char,
+        } => format!("text:{start_char}:{end_char}"),
+        Coordinate::PdfRegion { page, bbox } => format!(
+            "pdf:{page}:{}:{}:{}:{}",
+            bbox.x, bbox.y, bbox.width, bbox.height
+        ),
+        Coordinate::MediaTimestamp { start_ms, end_ms } => format!("media:{start_ms}:{end_ms}"),
+        Coordinate::BinarySpan {
+            byte_offset,
+            length,
+        } => format!("bin:{byte_offset}:{length}"),
+    }
+}
+
+pub fn decode_coord(s: &str) -> Result<Coordinate, PersistError> {
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        ["text", a, b] => Ok(Coordinate::TextRange {
+            start_char: a
+                .parse()
+                .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+            end_char: b
+                .parse()
+                .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+        }),
+        ["pdf", p, x, y, w, h] => Ok(Coordinate::PdfRegion {
+            page: p
+                .parse()
+                .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+            bbox: BoundingBox {
+                x: x.parse()
+                    .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+                y: y.parse()
+                    .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+                width: w
+                    .parse()
+                    .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+                height: h
+                    .parse()
+                    .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+            },
+        }),
+        ["media", a, b] => Ok(Coordinate::MediaTimestamp {
+            start_ms: a
+                .parse()
+                .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+            end_ms: b
+                .parse()
+                .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+        }),
+        ["bin", a, b] => Ok(Coordinate::BinarySpan {
+            byte_offset: a
+                .parse()
+                .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+            length: b
+                .parse()
+                .map_err(|_| PersistError::CorruptSchema(s.to_string()))?,
+        }),
+        _ => Err(PersistError::CorruptSchema(format!("bad coord: {s}"))),
+    }
+}
+
+pub fn role_to_str(r: EdgeRole) -> &'static str {
+    match r {
+        EdgeRole::Defines => "defines",
+        EdgeRole::Overrides => "overrides",
+        EdgeRole::Illustrates => "illustrates",
+        EdgeRole::Evidences => "evidences",
+    }
+}
+
+pub fn str_to_role(s: &str) -> Result<EdgeRole, PersistError> {
+    match s {
+        "defines" => Ok(EdgeRole::Defines),
+        "overrides" => Ok(EdgeRole::Overrides),
+        "illustrates" => Ok(EdgeRole::Illustrates),
+        "evidences" => Ok(EdgeRole::Evidences),
+        _ => Err(PersistError::CorruptSchema(format!("bad role: {s}"))),
+    }
+}
+
+pub fn encode_kinds(kinds: &[TokenKind]) -> String {
+    kinds
+        .iter()
+        .map(|k| match k {
+            TokenKind::Semantic => "S",
+            TokenKind::OpaqueTransport => "O",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn decode_kinds(s: &str) -> Result<Vec<TokenKind>, PersistError> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    s.split(',')
+        .map(|part| match part {
+            "S" => Ok(TokenKind::Semantic),
+            "O" => Ok(TokenKind::OpaqueTransport),
+            _ => Err(PersistError::CorruptSchema(format!("bad kind: {part}"))),
+        })
+        .collect()
+}
+
+#[cfg(feature = "sqlite")]
+pub mod sqlite_db {
+    use std::path::Path;
+
+    use rusqlite::{params, Connection};
+    use singular_core_verified::lattice::NodeRefCore;
+
+    use super::{
+        decode_coord, decode_kinds, encode_coord, encode_kinds, modality_to_str, role_to_str,
+        str_to_modality, str_to_role, IndexSnapshot, PersistError,
+    };
+    use crate::blackboard::BlackboardEntry;
+    use crate::lattice_index::ConceptNode;
+    use crate::store::{AssetRecord, FoldedProjection};
+
+    fn map_sql(err: rusqlite::Error) -> PersistError {
+        PersistError::Sqlite(err.to_string())
+    }
+
+    fn open_configured(path: &Path) -> Result<Connection, PersistError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| PersistError::Io(e.to_string()))?;
+            }
+        }
+        let conn = Connection::open(path).map_err(map_sql)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS assets (
+                 asset_id INTEGER PRIMARY KEY,
+                 uri TEXT NOT NULL,
+                 content_hash TEXT NOT NULL,
+                 payload_len INTEGER NOT NULL,
+                 modality TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS projections (
+                 proj_id INTEGER PRIMARY KEY,
+                 asset_id INTEGER NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+                 modality TEXT NOT NULL,
+                 extractor_id INTEGER NOT NULL,
+                 coord TEXT NOT NULL,
+                 kinds TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS folded_layers (
+                 proj_id INTEGER NOT NULL REFERENCES projections(proj_id) ON DELETE CASCADE,
+                 layer_idx INTEGER NOT NULL,
+                 token_count INTEGER NOT NULL,
+                 PRIMARY KEY (proj_id, layer_idx)
+             );
+             CREATE TABLE IF NOT EXISTS concept_nodes (
+                 node_id INTEGER PRIMARY KEY,
+                 rank INTEGER NOT NULL,
+                 label TEXT NOT NULL,
+                 gist TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS upward_edges (
+                 edge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 src_kind TEXT NOT NULL,
+                 src_id INTEGER NOT NULL,
+                 src_rank INTEGER NOT NULL,
+                 src_opaque INTEGER NOT NULL,
+                 target_node_id INTEGER NOT NULL REFERENCES concept_nodes(node_id) ON DELETE CASCADE,
+                 role TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS blackboard_entries (
+                 entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 author TEXT NOT NULL,
+                 concept_node_id INTEGER,
+                 asset_id INTEGER,
+                 summary TEXT NOT NULL,
+                 evidence_csv TEXT NOT NULL
+             );",
+        )
+        .map_err(map_sql)?;
+        Ok(conn)
+    }
+
+    /// Persists an `IndexSnapshot` atomically into `.singular/index.db` without storing raw file bytes.
+    pub fn save_sqlite(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistError> {
+        let mut conn = open_configured(path)?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        tx.execute_batch(
+            "DELETE FROM blackboard_entries;
+             DELETE FROM upward_edges;
+             DELETE FROM concept_nodes;
+             DELETE FROM folded_layers;
+             DELETE FROM projections;
+             DELETE FROM assets;",
+        )
+        .map_err(map_sql)?;
+
+        for (asset, hash) in snap.assets.values() {
+            tx.execute(
+                "INSERT INTO assets (asset_id, uri, content_hash, payload_len, modality) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    i64::try_from(asset.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
+                    asset.uri,
+                    format!("{hash:016x}"),
+                    i64::try_from(asset.payload_len).map_err(|_| PersistError::CorruptSchema("payload_len overflow".into()))?,
+                    modality_to_str(asset.modality),
+                ],
+            )
+            .map_err(map_sql)?;
+        }
+
+        for proj in snap.projections.values() {
+            tx.execute(
+                "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    i64::from(proj.id),
+                    i64::try_from(proj.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
+                    modality_to_str(proj.modality),
+                    i64::from(proj.extractor_id),
+                    encode_coord(proj.coord),
+                    encode_kinds(&proj.kinds),
+                ],
+            )
+            .map_err(map_sql)?;
+            for (idx, &tok) in proj.layer_tokens.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO folded_layers (proj_id, layer_idx, token_count) VALUES (?1, ?2, ?3)",
+                    params![
+                        i64::from(proj.id),
+                        i64::try_from(idx).map_err(|_| PersistError::CorruptSchema("layer_idx overflow".into()))?,
+                        i64::from(tok),
+                    ],
+                )
+                .map_err(map_sql)?;
+            }
+        }
+
+        for (node, gist) in snap.concept_nodes.values() {
+            tx.execute(
+                "INSERT INTO concept_nodes (node_id, rank, label, gist) VALUES (?1, ?2, ?3, ?4)",
+                params![i64::from(node.node_id), i64::from(node.rank), node.label, gist],
+            )
+            .map_err(map_sql)?;
+        }
+
+        for &(src, target, role) in &snap.edges {
+            let (kind, id, rank, opaque) = match src {
+                NodeRefCore::Projection {
+                    proj_id,
+                    is_only_opaque,
+                } => ("proj", proj_id, 0u32, i64::from(is_only_opaque)),
+                NodeRefCore::Concept { node_id, rank } => ("concept", node_id, rank, 0i64),
+            };
+            tx.execute(
+                "INSERT INTO upward_edges (src_kind, src_id, src_rank, src_opaque, target_node_id, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![kind, i64::from(id), i64::from(rank), opaque, i64::from(target), role_to_str(role)],
+            )
+            .map_err(map_sql)?;
+        }
+
+        for entry in &snap.blackboard {
+            let ev_csv = entry
+                .evidence_proj_ids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            tx.execute(
+                "INSERT INTO blackboard_entries (author, concept_node_id, asset_id, summary, evidence_csv) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    entry.author,
+                    entry.concept_node_id.map(i64::from),
+                    entry.asset_id.map(|v| v as i64),
+                    entry.summary,
+                    ev_csv,
+                ],
+            )
+            .map_err(map_sql)?;
+        }
+
+        tx.commit().map_err(map_sql)?;
+        Ok(())
+    }
+
+    /// Loads an `IndexSnapshot` from `.singular/index.db` in deterministic `BTreeMap` order.
+    pub fn load_sqlite(path: &Path) -> Result<IndexSnapshot, PersistError> {
+        let conn = open_configured(path)?;
+        let mut snap = IndexSnapshot::default();
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT asset_id, uri, content_hash, payload_len, modality FROM assets ORDER BY asset_id")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let asset_id: i64 = row.get(0)?;
+                    let uri: String = row.get(1)?;
+                    let hash_hex: String = row.get(2)?;
+                    let payload_len: i64 = row.get(3)?;
+                    let modality: String = row.get(4)?;
+                    Ok((asset_id, uri, hash_hex, payload_len, modality))
+                })
+                .map_err(map_sql)?;
+            for row in rows {
+                let (id, uri, hash_hex, len, mod_s) = row.map_err(map_sql)?;
+                let asset_id = u64::try_from(id)
+                    .map_err(|_| PersistError::CorruptSchema("negative asset_id".into()))?;
+                let payload_len = u64::try_from(len)
+                    .map_err(|_| PersistError::CorruptSchema("negative payload_len".into()))?;
+                let hash = u64::from_str_radix(&hash_hex, 16)
+                    .map_err(|_| PersistError::CorruptSchema("bad content_hash".into()))?;
+                snap.assets.insert(
+                    asset_id,
+                    (
+                        AssetRecord {
+                            asset_id,
+                            modality: str_to_modality(&mod_s)?,
+                            payload_len,
+                            uri,
+                        },
+                        hash,
+                    ),
+                );
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT proj_id, asset_id, modality, extractor_id, coord, kinds FROM projections ORDER BY proj_id")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            for row in rows {
+                let (pid, aid, mod_s, ext, coord_s, kinds_s) = row.map_err(map_sql)?;
+                let id = u32::try_from(pid)
+                    .map_err(|_| PersistError::CorruptSchema("bad proj_id".into()))?;
+                let asset_id = u64::try_from(aid)
+                    .map_err(|_| PersistError::CorruptSchema("bad asset_id".into()))?;
+                let extractor_id = u32::try_from(ext)
+                    .map_err(|_| PersistError::CorruptSchema("bad extractor_id".into()))?;
+                snap.projections.insert(
+                    id,
+                    FoldedProjection {
+                        id,
+                        asset_id,
+                        modality: str_to_modality(&mod_s)?,
+                        extractor_id,
+                        coord: decode_coord(&coord_s)?,
+                        layer_tokens: Vec::new(),
+                        kinds: decode_kinds(&kinds_s)?,
+                    },
+                );
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT proj_id, token_count FROM folded_layers ORDER BY proj_id, layer_idx")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(map_sql)?;
+            for row in rows {
+                let (pid, tok) = row.map_err(map_sql)?;
+                let id = u32::try_from(pid)
+                    .map_err(|_| PersistError::CorruptSchema("bad layer proj_id".into()))?;
+                let token_count = u32::try_from(tok)
+                    .map_err(|_| PersistError::CorruptSchema("bad token_count".into()))?;
+                let proj = snap.projections.get_mut(&id).ok_or_else(|| {
+                    PersistError::CorruptSchema(format!("dangling folded_layer proj_id {id}"))
+                })?;
+                proj.layer_tokens.push(token_count);
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT node_id, rank, label, gist FROM concept_nodes ORDER BY node_id")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            for row in rows {
+                let (nid, rank, label, gist) = row.map_err(map_sql)?;
+                let node_id = u32::try_from(nid)
+                    .map_err(|_| PersistError::CorruptSchema("bad node_id".into()))?;
+                let rank = u32::try_from(rank)
+                    .map_err(|_| PersistError::CorruptSchema("bad rank".into()))?;
+                snap.concept_nodes.insert(
+                    node_id,
+                    (
+                        ConceptNode {
+                            node_id,
+                            rank,
+                            label,
+                        },
+                        gist,
+                    ),
+                );
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT src_kind, src_id, src_rank, src_opaque, target_node_id, role FROM upward_edges ORDER BY edge_id")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            for row in rows {
+                let (kind, sid, srank, sopaque, tid, role_s) = row.map_err(map_sql)?;
+                let sid_u32 = u32::try_from(sid)
+                    .map_err(|_| PersistError::CorruptSchema("bad src_id".into()))?;
+                let target = u32::try_from(tid)
+                    .map_err(|_| PersistError::CorruptSchema("bad target_node_id".into()))?;
+                let src = match kind.as_str() {
+                    "proj" => NodeRefCore::Projection {
+                        proj_id: sid_u32,
+                        is_only_opaque: sopaque != 0,
+                    },
+                    "concept" => NodeRefCore::Concept {
+                        node_id: sid_u32,
+                        rank: u32::try_from(srank)
+                            .map_err(|_| PersistError::CorruptSchema("bad src_rank".into()))?,
+                    },
+                    _ => {
+                        return Err(PersistError::CorruptSchema(format!(
+                            "bad edge src_kind: {kind}"
+                        )))
+                    }
+                };
+                snap.edges.push((src, target, str_to_role(&role_s)?));
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT author, concept_node_id, asset_id, summary, evidence_csv FROM blackboard_entries ORDER BY entry_id")
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            for row in rows {
+                let (author, cid, aid, summary, ev_csv) = row.map_err(map_sql)?;
+                let evidence_proj_ids = if ev_csv.is_empty() {
+                    Vec::new()
+                } else {
+                    ev_csv
+                        .split(',')
+                        .map(|s| {
+                            s.parse::<u32>()
+                                .map_err(|_| PersistError::CorruptSchema("bad evidence id".into()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                snap.blackboard.push(BlackboardEntry {
+                    author,
+                    concept_node_id: cid
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| PersistError::CorruptSchema("bad bb concept_id".into()))?,
+                    asset_id: aid.map(|v| v as u64),
+                    summary,
+                    evidence_proj_ids,
+                });
+            }
+        }
+
+        Ok(snap)
+    }
+}
+
+/// Saves `IndexSnapshot` to `path` (using SQLite when `sqlite` feature is active).
+pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistError> {
+    #[cfg(feature = "sqlite")]
+    {
+        sqlite_db::save_sqlite(path, snap)
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let mut out = String::new();
+        for (asset, hash) in snap.assets.values() {
+            out.push_str(&format!(
+                "A|{}|{}|{}|{}|{:016x}\n",
+                asset.asset_id,
+                modality_to_str(asset.modality),
+                asset.payload_len,
+                asset.uri.replace('\n', " "),
+                hash
+            ));
+        }
+        for proj in snap.projections.values() {
+            let layers = proj
+                .layer_tokens
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(
+                "P|{}|{}|{}|{}|{}|{}|{}\n",
+                proj.id,
+                proj.asset_id,
+                modality_to_str(proj.modality),
+                proj.extractor_id,
+                encode_coord(proj.coord),
+                layers,
+                encode_kinds(&proj.kinds)
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| PersistError::Io(e.to_string()))?;
+            }
+        }
+        std::fs::write(path, out).map_err(|e| PersistError::Io(e.to_string()))
+    }
+}
+
+/// Loads `IndexSnapshot` from `path` (using SQLite when `sqlite` feature is active).
+pub fn load_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
+    #[cfg(feature = "sqlite")]
+    {
+        sqlite_db::load_sqlite(path)
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let text = std::fs::read_to_string(path).map_err(|e| PersistError::Io(e.to_string()))?;
+        let mut snap = IndexSnapshot::default();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            match parts.as_slice() {
+                ["A", id_s, mod_s, len_s, uri, hash_s] => {
+                    let asset_id: u64 = id_s
+                        .parse()
+                        .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
+                    let payload_len: u64 = len_s
+                        .parse()
+                        .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
+                    let hash = u64::from_str_radix(hash_s, 16)
+                        .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
+                    snap.assets.insert(
+                        asset_id,
+                        (
+                            AssetRecord {
+                                asset_id,
+                                modality: str_to_modality(mod_s)?,
+                                payload_len,
+                                uri: (*uri).to_string(),
+                            },
+                            hash,
+                        ),
+                    );
+                }
+                ["P", pid_s, aid_s, mod_s, ext_s, coord_s, layers_s, kinds_s] => {
+                    let id: u32 = pid_s
+                        .parse()
+                        .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
+                    let asset_id: u64 = aid_s
+                        .parse()
+                        .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
+                    let extractor_id: u32 = ext_s
+                        .parse()
+                        .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
+                    let layer_tokens = if layers_s.is_empty() {
+                        Vec::new()
+                    } else {
+                        layers_s
+                            .split(',')
+                            .map(|v| {
+                                v.parse::<u32>()
+                                    .map_err(|_| PersistError::CorruptSchema(line.to_string()))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    snap.projections.insert(
+                        id,
+                        FoldedProjection {
+                            id,
+                            asset_id,
+                            modality: str_to_modality(mod_s)?,
+                            extractor_id,
+                            coord: decode_coord(coord_s)?,
+                            layer_tokens,
+                            kinds: decode_kinds(kinds_s)?,
+                        },
+                    );
+                }
+                _ => return Err(PersistError::CorruptSchema(line.to_string())),
+            }
+        }
+        Ok(snap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{content_hash_64, load_snapshot, save_snapshot, IndexSnapshot};
+    use crate::store::{AssetRecord, FoldedProjection};
+    use singular_core_verified::coords::{Coordinate, Modality};
+    use singular_core_verified::tokens::TokenKind;
+
+    #[test]
+    fn round_trips_snapshot_and_skips_unchanged_hash() {
+        let mut snap = IndexSnapshot::default();
+        let bytes = b"fn main() {}\n";
+        let hash = content_hash_64(bytes);
+        snap.assets.insert(
+            1,
+            (
+                AssetRecord {
+                    asset_id: 1,
+                    modality: Modality::Text,
+                    payload_len: bytes.len() as u64,
+                    uri: "src/main.rs".to_string(),
+                },
+                hash,
+            ),
+        );
+        snap.projections.insert(
+            10,
+            FoldedProjection {
+                id: 10,
+                asset_id: 1,
+                modality: Modality::Text,
+                extractor_id: 1,
+                coord: Coordinate::TextRange {
+                    start_char: 0,
+                    end_char: bytes.len() as u64,
+                },
+                layer_tokens: vec![3],
+                kinds: vec![TokenKind::Semantic],
+            },
+        );
+        assert!(snap.is_unchanged(1, hash));
+        assert!(!snap.is_unchanged(1, hash ^ 1));
+
+        let tmp = std::env::temp_dir().join("singular_m7_persist_test.db");
+        let _ = std::fs::remove_file(&tmp);
+        save_snapshot(&tmp, &snap).unwrap();
+        let loaded = load_snapshot(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(loaded.assets, snap.assets);
+        assert_eq!(loaded.projections, snap.projections);
+        let (store, _, _, next_id) = loaded.restore().unwrap();
+        assert_eq!(next_id, 11);
+        assert!(store.projection(10).is_some());
+    }
+}

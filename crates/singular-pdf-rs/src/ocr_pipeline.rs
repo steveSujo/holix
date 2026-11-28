@@ -64,6 +64,88 @@ pub fn classify_region(cfg: OracleGateConfig, sig: OracleSignals) -> TokenKind {
     admit_extraction(cfg, sig)
 }
 
+/// Feature-gated Cactus 4.0.0 `memmap2` IPC adapter for Mirage OCR and Needle 3 inference.
+#[cfg(feature = "cactus-ffi")]
+#[derive(Debug, Clone)]
+pub struct CactusIpcBackend {
+    pub ipc_path: std::path::PathBuf,
+}
+
+#[cfg(feature = "cactus-ffi")]
+impl CactusIpcBackend {
+    /// Writes a compact IPC header (`ocr_bps: u16, needle_bps: i32, flags: u8`) for test/IPC round-trips.
+    pub fn write_ipc_signal(
+        path: &std::path::Path,
+        ocr_bps: u16,
+        needle_bps: Option<u16>,
+        has_ungrounded_fields: bool,
+        has_non_latin_fallback: bool,
+    ) -> Result<(), PdfAccessError> {
+        let mut buf = [0u8; 8];
+        buf[0..2].copy_from_slice(&ocr_bps.to_le_bytes());
+        let needle_i32 = needle_bps.map(i32::from).unwrap_or(-1);
+        buf[2..6].copy_from_slice(&needle_i32.to_le_bytes());
+        buf[6] = u8::from(has_ungrounded_fields) | (u8::from(has_non_latin_fallback) << 1);
+        std::fs::write(path, buf).map_err(|_| PdfAccessError::RasterizeFailed)
+    }
+
+    fn read_ipc_signal(&self) -> Result<(u16, Option<u16>, bool, bool), PdfAccessError> {
+        let file =
+            std::fs::File::open(&self.ipc_path).map_err(|_| PdfAccessError::RasterizeFailed)?;
+        // SAFETY: `CactusIpcBackend` is strictly isolated behind `--features cactus-ffi`, opens a
+        // dedicated read-only IPC file, and validates the mapped slice length (`>= 7`) before reading.
+        let mmap = unsafe { memmap2::Mmap::map(&file) }
+            .map_err(|_| PdfAccessError::RasterizeFailed)?;
+        if mmap.len() < 7 {
+            return Err(PdfAccessError::RasterizeFailed);
+        }
+        let ocr_bps = u16::from_le_bytes([mmap[0], mmap[1]]);
+        let needle_raw = i32::from_le_bytes([mmap[2], mmap[3], mmap[4], mmap[5]]);
+        let needle_bps = if needle_raw < 0 {
+            None
+        } else {
+            u16::try_from(needle_raw).ok()
+        };
+        let flags = mmap[6];
+        Ok((ocr_bps, needle_bps, (flags & 1) != 0, (flags & 2) != 0))
+    }
+}
+
+#[cfg(feature = "cactus-ffi")]
+impl MirageOcrBackend for CactusIpcBackend {
+    fn recognize_tile(
+        &self,
+        _tile_rgb: &[u8],
+        _tile: TileRect,
+    ) -> Result<Vec<MirageOcrResult>, PdfAccessError> {
+        let (ocr_bps, _, has_ungrounded_fields, has_non_latin_fallback) = self.read_ipc_signal()?;
+        Ok(vec![MirageOcrResult {
+            raw_bbox: MirageBBox {
+                x1: 0,
+                y1: 0,
+                x2: 1000,
+                y2: 1000,
+            },
+            line_tokens: vec![128],
+            ocr_bps,
+            has_ungrounded_fields,
+            has_non_latin_fallback,
+        }])
+    }
+}
+
+#[cfg(feature = "cactus-ffi")]
+impl NeedleBackend for CactusIpcBackend {
+    fn infer_window(
+        &self,
+        _window: WindowSlice,
+        _line_tokens: &[u32],
+    ) -> Result<Option<u16>, PdfAccessError> {
+        let (_, needle_bps, _, _) = self.read_ipc_signal()?;
+        Ok(needle_bps)
+    }
+}
+
 #[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(6)]
@@ -151,5 +233,42 @@ mod tests {
             ),
             TokenKind::OpaqueTransport
         );
+    }
+
+    #[cfg(feature = "cactus-ffi")]
+    #[test]
+    fn cactus_ipc_mmap_round_trips_oracle_signals() {
+        use super::{CactusIpcBackend, MirageOcrBackend, NeedleBackend};
+        use singular_core_verified::pdf::needle_budget::WindowSlice;
+        use singular_core_verified::pdf::tile_geom::TileRect;
+        let tmp = std::env::temp_dir().join("singular_m7_cactus_ipc.bin");
+        CactusIpcBackend::write_ipc_signal(&tmp, 9100, Some(8400), false, false).unwrap();
+        let backend = CactusIpcBackend {
+            ipc_path: tmp.clone(),
+        };
+        let ocr = backend
+            .recognize_tile(
+                &[],
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+            )
+            .unwrap();
+        assert_eq!(ocr[0].ocr_bps, 9100);
+        let needle = backend
+            .infer_window(
+                WindowSlice {
+                    start_idx: 0,
+                    count: 1,
+                    used_tokens: 128,
+                },
+                &[128],
+            )
+            .unwrap();
+        assert_eq!(needle, Some(8400));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

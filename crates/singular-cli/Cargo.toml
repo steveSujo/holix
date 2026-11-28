@@ -1,0 +1,20 @@
+[package]
+name = "singular-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "singular"
+path = "src/main.rs"
+
+[dependencies]
+singular-core-verified = { path = "../singular-core-verified" }
+singular-pdf-rs = { path = "../singular-pdf-rs" }
+singular-rs = { path = "../singular-rs", features = ["sqlite"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

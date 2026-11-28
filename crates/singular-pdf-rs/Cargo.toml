@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+hayro-raster = ["dep:hayro"]
+cactus-ffi = ["dep:memmap2"]
+
 [dependencies]
 singular-core-verified = { path = "../singular-core-verified" }
+hayro = { version = "0.9", optional = true }
+memmap2 = { version = "0.9", optional = true }
 
 [lints]
 workspace = true

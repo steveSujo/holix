@@ -156,6 +156,86 @@ pub fn patch_perceptual_buffer(buf: &mut [u8], ops: &[ResidualOp]) -> bool {
     apply_residual_patch(buf, ops)
 }
 
+/// Supported source languages for Tree-sitter AST symbol slicing.
+#[cfg(feature = "tree-sitter-ast")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AstLanguage {
+    Rust,
+    Python,
+    Markdown,
+}
+
+/// Deterministic Tree-sitter AST slicer emitting Fold Layer 1 symbol projections.
+#[cfg(feature = "tree-sitter-ast")]
+pub fn ingest_tree_sitter_ast(
+    store: &mut IndexStore,
+    asset_id: u64,
+    uri: String,
+    extractor_id: u32,
+    lang: AstLanguage,
+    text: &str,
+    next_proj_id: &mut u32,
+) -> Result<Vec<u32>, IngestError> {
+    if text.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+    let mut parser = tree_sitter::Parser::new();
+    match lang {
+        AstLanguage::Rust => parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .map_err(|_| IngestError::EmptyPayload)?,
+        AstLanguage::Python => parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .map_err(|_| IngestError::EmptyPayload)?,
+        AstLanguage::Markdown => parser
+            .set_language(&tree_sitter_md::LANGUAGE.into())
+            .map_err(|_| IngestError::EmptyPayload)?,
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return ingest_markdown_or_code(
+            store,
+            asset_id,
+            uri,
+            Modality::Text,
+            extractor_id,
+            text,
+            next_proj_id,
+        );
+    };
+    store.register_asset(AssetRecord {
+        asset_id,
+        modality: Modality::Text,
+        payload_len: text.len() as u64,
+        uri,
+    })?;
+
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut ids = Vec::new();
+    for child in root.children(&mut cursor) {
+        let start = child.start_byte();
+        let end = child.end_byte();
+        if end > start && end <= text.len() {
+            let proj_id = *next_proj_id;
+            *next_proj_id = next_proj_id.saturating_add(1);
+            store.insert_projection(FoldedProjection {
+                id: proj_id,
+                asset_id,
+                modality: Modality::Text,
+                extractor_id,
+                coord: Coordinate::TextRange {
+                    start_char: start as u64,
+                    end_char: end as u64,
+                },
+                layer_tokens: vec![estimate_text_tokens(end - start)],
+                kinds: vec![TokenKind::Semantic],
+            })?;
+            ids.push(proj_id);
+        }
+    }
+    Ok(ids)
+}
+
 #[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(6)]
@@ -302,5 +382,48 @@ mod tests {
             &[ResidualOp { offset: 9, byte: 0 }]
         ));
         assert_eq!(buf, [1, 2, 3, 4]);
+    }
+
+    #[cfg(feature = "tree-sitter-ast")]
+    #[test]
+    fn tree_sitter_ast_slices_rust_python_and_markdown() {
+        use super::{ingest_tree_sitter_ast, AstLanguage};
+        let mut store = IndexStore::new();
+        let mut next_id = 1;
+        let rs_ids = ingest_tree_sitter_ast(
+            &mut store,
+            100,
+            "lib.rs".to_string(),
+            3,
+            AstLanguage::Rust,
+            "pub fn alpha() {}\npub fn beta() {}\n",
+            &mut next_id,
+        )
+        .unwrap();
+        assert_eq!(rs_ids.len(), 2);
+
+        let py_ids = ingest_tree_sitter_ast(
+            &mut store,
+            101,
+            "app.py".to_string(),
+            3,
+            AstLanguage::Python,
+            "def f():\n    return 1\n",
+            &mut next_id,
+        )
+        .unwrap();
+        assert!(!py_ids.is_empty());
+
+        let md_ids = ingest_tree_sitter_ast(
+            &mut store,
+            102,
+            "doc.md".to_string(),
+            3,
+            AstLanguage::Markdown,
+            "# Heading\n\nParagraph\n",
+            &mut next_id,
+        )
+        .unwrap();
+        assert!(!md_ids.is_empty());
     }
 }

@@ -59,6 +59,47 @@ pub fn inspect_pdf_bytes(
     Ok(())
 }
 
+/// Feature-gated `hayro` pure-Rust PDF rasterizer implementing `PageRasterizer`.
+#[cfg(feature = "hayro-raster")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HayroRasterizer;
+
+#[cfg(feature = "hayro-raster")]
+impl PageRasterizer for HayroRasterizer {
+    fn page_count(&self, bytes: &[u8]) -> Result<u32, PdfAccessError> {
+        let pdf = hayro::hayro_syntax::Pdf::new(std::sync::Arc::new(bytes.to_vec()))
+            .map_err(|_| PdfAccessError::RasterizeFailed)?;
+        u32::try_from(pdf.pages().len()).map_err(|_| PdfAccessError::RasterizeFailed)
+    }
+
+    fn rasterize_page(&self, bytes: &[u8], page_index: u32) -> Result<RasterPage, PdfAccessError> {
+        let pdf = hayro::hayro_syntax::Pdf::new(std::sync::Arc::new(bytes.to_vec()))
+            .map_err(|_| PdfAccessError::RasterizeFailed)?;
+        let pages = pdf.pages();
+        let page = pages
+            .get(page_index as usize)
+            .ok_or(PdfAccessError::RasterizeFailed)?;
+        let cache = hayro::RenderCache::new();
+        let pixmap = hayro::render(
+            page,
+            &cache,
+            &hayro::hayro_interpret::InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings::default(),
+        );
+        let width = u32::from(pixmap.width());
+        let height = u32::from(pixmap.height());
+        let rgba = pixmap.data();
+        let mut rgb = Vec::with_capacity(rgba.len() * 3);
+        for px in rgba {
+            rgb.push(px.r);
+            rgb.push(px.g);
+            rgb.push(px.b);
+        }
+        RasterPage::new(PageDims { width, height }, rgb)
+    }
+}
+
 #[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(7)]

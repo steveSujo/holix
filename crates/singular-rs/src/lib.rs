@@ -1,6 +1,8 @@
 pub mod blackboard;
+pub mod hydrate;
 pub mod ingest;
 pub mod lattice_index;
+pub mod persist;
 pub mod store;
 
 use singular_core_verified::checked_span_end;
