@@ -1,0 +1,222 @@
+use std::collections::HashMap;
+
+use singular_core_verified::coords::{validate_coordinate, Coordinate, Modality};
+use singular_core_verified::retrieval::CandidateCore;
+use singular_core_verified::tokens::{projection_is_only_opaque, unfold_token_count, TokenKind};
+
+/// Errors emitted by the index-only asset and projection store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    AssetAlreadyExists,
+    UnknownAsset,
+    InvalidCoordinate,
+    DuplicateProjection,
+    InvalidProjectionTokens,
+}
+
+/// Index-only asset metadata record storing `payload_len` without copying raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetRecord {
+    pub asset_id: u64,
+    pub modality: Modality,
+    pub payload_len: u64,
+    pub uri: String,
+}
+
+/// Multi-layer folded token projection anchored to a validated asset coordinate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldedProjection {
+    pub id: u32,
+    pub asset_id: u64,
+    pub modality: Modality,
+    pub extractor_id: u32,
+    pub coord: Coordinate,
+    pub layer_tokens: Vec<u32>,
+    pub kinds: Vec<TokenKind>,
+}
+
+impl FoldedProjection {
+    /// Returns the overflow-safe unfolded token count up to `depth` layers.
+    pub fn unfolded_tokens(&self, depth: usize) -> Option<u32> {
+        unfold_token_count(&self.layer_tokens, depth)
+    }
+
+    /// Returns `true` when every token in this projection is `OpaqueTransport`.
+    pub fn is_only_opaque(&self) -> bool {
+        projection_is_only_opaque(&self.kinds)
+    }
+}
+
+/// In-memory index-only store validating every projection coordinate against its asset.
+#[derive(Debug, Default)]
+pub struct IndexStore {
+    assets: HashMap<u64, AssetRecord>,
+    projections: Vec<FoldedProjection>,
+    proj_by_id: HashMap<u32, usize>,
+}
+
+impl IndexStore {
+    /// Creates an empty `IndexStore`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an asset's metadata (`payload_len`, `modality`, `uri`) without storing raw bytes.
+    pub fn register_asset(&mut self, asset: AssetRecord) -> Result<(), StoreError> {
+        if self.assets.contains_key(&asset.asset_id) {
+            return Err(StoreError::AssetAlreadyExists);
+        }
+        self.assets.insert(asset.asset_id, asset);
+        Ok(())
+    }
+
+    /// Looks up an asset by ID.
+    pub fn asset(&self, asset_id: u64) -> Option<&AssetRecord> {
+        self.assets.get(&asset_id)
+    }
+
+    /// Inserts a `FoldedProjection` after validating its `Coordinate` against `asset.payload_len`.
+    pub fn insert_projection(&mut self, proj: FoldedProjection) -> Result<(), StoreError> {
+        let asset = self
+            .assets
+            .get(&proj.asset_id)
+            .ok_or(StoreError::UnknownAsset)?;
+        if !validate_coordinate(proj.coord, asset.payload_len) {
+            return Err(StoreError::InvalidCoordinate);
+        }
+        if proj.kinds.is_empty() || proj.unfolded_tokens(proj.layer_tokens.len()).is_none() {
+            return Err(StoreError::InvalidProjectionTokens);
+        }
+        if self.proj_by_id.contains_key(&proj.id) {
+            return Err(StoreError::DuplicateProjection);
+        }
+        let idx = self.projections.len();
+        self.proj_by_id.insert(proj.id, idx);
+        self.projections.push(proj);
+        Ok(())
+    }
+
+    /// Looks up a projection by ID.
+    pub fn projection(&self, proj_id: u32) -> Option<&FoldedProjection> {
+        let &idx = self.proj_by_id.get(&proj_id)?;
+        self.projections.get(idx)
+    }
+
+    /// Returns all stored projections in insertion order.
+    pub fn projections(&self) -> &[FoldedProjection] {
+        &self.projections
+    }
+
+    /// Computes unfolded token count for `proj_id` at `depth`.
+    pub fn unfolded_tokens(&self, proj_id: u32, depth: usize) -> Option<u32> {
+        self.projection(proj_id)?.unfolded_tokens(depth)
+    }
+
+    /// Builds `(proj_id, CandidateCore)` pairs at `depth` for budget-bounded retrieval.
+    pub fn candidates(&self, depth: usize) -> Vec<(u32, CandidateCore)> {
+        let mut out = Vec::new();
+        for proj in &self.projections {
+            let Some(asset) = self.assets.get(&proj.asset_id) else {
+                continue;
+            };
+            let Some(token_count) = proj.unfolded_tokens(depth) else {
+                continue;
+            };
+            out.push((
+                proj.id,
+                CandidateCore {
+                    asset_id: proj.asset_id,
+                    modality: proj.modality,
+                    extractor_id: proj.extractor_id,
+                    coord: proj.coord,
+                    payload_len: asset.payload_len,
+                    token_count,
+                },
+            ));
+        }
+        out
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn verify_store_coord_and_unfold_no_panic() {
+    let payload_len: u64 = kani::any();
+    let offset: u64 = kani::any();
+    let len: u64 = kani::any();
+    let coord = Coordinate::BinarySpan {
+        byte_offset: offset,
+        length: len,
+    };
+    let valid = validate_coordinate(coord, payload_len);
+    if valid {
+        assert!(offset <= payload_len);
+    }
+
+    let layers: [u32; 4] = kani::any();
+    let d1: usize = kani::any();
+    let d2: usize = kani::any();
+    kani::assume(d1 <= d2 && d2 <= layers.len());
+    if let (Some(c1), Some(c2)) = (
+        unfold_token_count(&layers, d1),
+        unfold_token_count(&layers, d2),
+    ) {
+        assert!(c1 <= c2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AssetRecord, FoldedProjection, IndexStore, StoreError};
+    use singular_core_verified::coords::{Coordinate, Modality};
+    use singular_core_verified::tokens::TokenKind;
+
+    #[test]
+    fn validates_coordinates_and_unfolds_folded_tokens() {
+        let mut store = IndexStore::new();
+        store
+            .register_asset(AssetRecord {
+                asset_id: 1,
+                modality: Modality::Text,
+                payload_len: 100,
+                uri: "docs/spec.md".to_string(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.insert_projection(FoldedProjection {
+                id: 10,
+                asset_id: 1,
+                modality: Modality::Text,
+                extractor_id: 7,
+                coord: Coordinate::TextRange {
+                    start_char: 50,
+                    end_char: 20,
+                },
+                layer_tokens: vec![12],
+                kinds: vec![TokenKind::Semantic],
+            }),
+            Err(StoreError::InvalidCoordinate)
+        );
+
+        store
+            .insert_projection(FoldedProjection {
+                id: 11,
+                asset_id: 1,
+                modality: Modality::Text,
+                extractor_id: 7,
+                coord: Coordinate::TextRange {
+                    start_char: 0,
+                    end_char: 64,
+                },
+                layer_tokens: vec![10, 20, 30],
+                kinds: vec![TokenKind::Semantic, TokenKind::OpaqueTransport],
+            })
+            .unwrap();
+
+        assert_eq!(store.unfolded_tokens(11, 2), Some(30));
+        assert_eq!(store.unfolded_tokens(11, 5), Some(60));
+        assert!(!store.projection(11).unwrap().is_only_opaque());
+    }
+}
