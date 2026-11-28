@@ -95,15 +95,31 @@ pub(crate) fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Res
     Ok(())
 }
 
+/// Normalizes `file_path` to a workspace-root-relative forward-slash URI when inside `workspace_root`,
+/// falling back to a canonicalized forward-slash absolute path otherwise.
+pub(crate) fn normalize_asset_uri(file_path: &Path, workspace_root: Option<&Path>) -> String {
+    let norm_file = normalize_mount_path(file_path)
+        .unwrap_or_else(|_| file_path.to_string_lossy().replace('\\', "/"));
+    if let Some(root) = workspace_root {
+        if let Ok(norm_root) = normalize_mount_path(root) {
+            let prefix = format!("{}/", norm_root.trim_end_matches('/'));
+            if let Some(rel) = norm_file.strip_prefix(&prefix) {
+                return rel.to_string();
+            }
+        }
+    }
+    norm_file
+}
+
 /// Ingests one already-read file into `snap`, assigning `forced_asset_id` or a fresh ID.
 pub(crate) fn ingest_single_file_into_snapshot(
     snap: &mut IndexSnapshot,
     file_path: &Path,
+    uri: String,
     forced_asset_id: Option<u64>,
     bytes: &[u8],
     mtime_ms: u64,
 ) -> Result<(), String> {
-    let uri = file_path.to_string_lossy().replace('\\', "/");
     let hash = content_hash_64(bytes);
     let (mut store, _, _, mut next_proj_id) = snap.restore().map_err(|e| format!("{e:?}"))?;
     let next_asset_id = snap.assets.keys().copied().max().unwrap_or(0).saturating_add(1);
@@ -189,8 +205,15 @@ pub(crate) fn ingest_single_file_into_snapshot(
     Ok(())
 }
 
-/// Ingests a file or directory into `snap`, skipping unchanged content hashes.
-pub fn ingest_path_into_snapshot(snap: &mut IndexSnapshot, target: &Path) -> Result<(usize, usize), String> {
+/// Ingests a file or directory into `snap`, normalizing URIs relative to `workspace_root` when inside it.
+pub(crate) fn ingest_path_into_snapshot_in_root(
+    snap: &mut IndexSnapshot,
+    target: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<(usize, usize), String> {
+    if !target.exists() {
+        return Err(format!("path does not exist: {}", target.display()));
+    }
     if target.is_dir() {
         if let Ok(norm_root) = crate::registry::normalize_mount_path(target) {
             snap.roots.insert(norm_root);
@@ -204,7 +227,7 @@ pub fn ingest_path_into_snapshot(snap: &mut IndexSnapshot, target: &Path) -> Res
     let mut skipped = 0usize;
 
     for file_path in files {
-        let uri = file_path.to_string_lossy().replace('\\', "/");
+        let uri = normalize_asset_uri(&file_path, workspace_root);
         let bytes = std::fs::read(&file_path).map_err(|e| e.to_string())?;
         if bytes.is_empty() {
             continue;
@@ -225,11 +248,17 @@ pub fn ingest_path_into_snapshot(snap: &mut IndexSnapshot, target: &Path) -> Res
         }
 
         let mtime_ms = crate::sync::file_mtime_ms(&file_path);
-        ingest_single_file_into_snapshot(snap, &file_path, existing_id, &bytes, mtime_ms)?;
+        ingest_single_file_into_snapshot(snap, &file_path, uri, existing_id, &bytes, mtime_ms)?;
         ingested += 1;
     }
 
     Ok((ingested, skipped))
+}
+
+/// Ingests a file or directory into `snap`, skipping unchanged content hashes.
+pub fn ingest_path_into_snapshot(snap: &mut IndexSnapshot, target: &Path) -> Result<(usize, usize), String> {
+    let cwd = std::env::current_dir().ok();
+    ingest_path_into_snapshot_in_root(snap, target, cwd.as_deref())
 }
 
 fn load_or_default(db_path: &Path) -> Result<IndexSnapshot, String> {
@@ -284,7 +313,7 @@ impl ServeCache {
     }
 }
 
-fn workspace_root_from_db(db_path: &Path) -> PathBuf {
+pub(crate) fn workspace_root_from_db(db_path: &Path) -> PathBuf {
     if db_path.file_name().and_then(|s| s.to_str()) == Some("index.db") {
         if let Some(dot_singular) = db_path.parent() {
             if dot_singular.file_name().and_then(|s| s.to_str()) == Some(".singular") {

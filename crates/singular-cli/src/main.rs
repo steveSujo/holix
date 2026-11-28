@@ -139,7 +139,7 @@ fn main() {
             rw,
             global,
         } => {
-            let norm_path = registry::normalize_mount_path(&path).unwrap_or_else(|e| {
+            let norm_path = validate_mount_dir(&path).unwrap_or_else(|e| {
                 eprintln!("singular: mount path error: {e}");
                 std::process::exit(1);
             });
@@ -213,5 +213,38 @@ fn main() {
                 }
             },
         },
+    }
+}
+
+fn validate_mount_dir(path: &std::path::Path) -> Result<String, String> {
+    if !path.is_dir() {
+        return Err(format!(
+            "mount directory does not exist or is not a directory: {}",
+            path.display()
+        ));
+    }
+    registry::normalize_mount_path(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use singular_rs::persist::IndexSnapshot;
+
+    use super::{mcp, validate_mount_dir};
+
+    #[test]
+    fn missing_ingest_path_returns_err() {
+        let mut snap = IndexSnapshot::default();
+        let err = mcp::ingest_path_into_snapshot(&mut snap, Path::new("no_such_path_v092.rs"))
+            .unwrap_err();
+        assert!(err.contains("path does not exist"), "got: {err}");
+    }
+
+    #[test]
+    fn missing_mount_path_returns_err() {
+        let err = validate_mount_dir(Path::new("no_such_mount_dir_v092")).unwrap_err();
+        assert!(err.contains("does not exist"), "got: {err}");
     }
 }

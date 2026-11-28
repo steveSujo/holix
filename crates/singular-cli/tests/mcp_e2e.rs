@@ -492,7 +492,7 @@ stories:
     let disc_payload: Value =
         serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let projs = disc_payload["projections"].as_array().unwrap();
-    assert!(!projs.is_empty(), "projs: {projs:?}");
+    assert_eq!(projs.len(), 1, "projs: {projs:?}");
     assert!(projs[0]["label"]
         .as_str()
         .unwrap()

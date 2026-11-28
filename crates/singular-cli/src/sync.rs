@@ -4,7 +4,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use singular_rs::persist::{content_hash_64, save_snapshot};
 
-use crate::mcp::{collect_files, ingest_single_file_into_snapshot, ServeCache};
+use crate::mcp::{
+    collect_files, ingest_single_file_into_snapshot, normalize_asset_uri, workspace_root_from_db,
+    ServeCache,
+};
 
 /// Returns file modification time in milliseconds since `UNIX_EPOCH` (`0` on error).
 pub fn file_mtime_ms(path: &Path) -> u64 {
@@ -38,11 +41,18 @@ pub fn sync_dirty_assets(
         .map(|(&aid, (a, hash))| (aid, a.uri.clone(), a.mtime_ms, a.payload_len, *hash))
         .collect();
 
+    let ws_root = workspace_root_from_db(db_path);
     let mut dirty = false;
-    let mut tracked_uris: HashSet<String> = HashSet::with_capacity(tracked.len());
+    let mut tracked_uris: HashSet<String> = HashSet::with_capacity(tracked.len() * 2);
 
     for (aid, uri, old_mtime, old_len, old_hash) in tracked {
-        let p = Path::new(&uri);
+        let p_buf = if Path::new(&uri).is_relative() {
+            ws_root.join(&uri)
+        } else {
+            PathBuf::from(&uri)
+        };
+        let p = p_buf.as_path();
+        let abs_uri = normalize_asset_uri(p, None);
         let meta = match std::fs::metadata(p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -52,6 +62,7 @@ pub fn sync_dirty_assets(
             }
             Err(_) => {
                 tracked_uris.insert(uri);
+                tracked_uris.insert(abs_uri);
                 continue;
             }
         };
@@ -66,6 +77,7 @@ pub fn sync_dirty_assets(
 
         if cur_mtime == old_mtime && cur_len == old_len {
             tracked_uris.insert(uri);
+            tracked_uris.insert(abs_uri);
             continue;
         }
 
@@ -73,6 +85,7 @@ pub fn sync_dirty_assets(
             Ok(b) => b,
             Err(_) => {
                 tracked_uris.insert(uri);
+                tracked_uris.insert(abs_uri);
                 continue;
             }
         };
@@ -89,11 +102,20 @@ pub fn sync_dirty_assets(
             }
             dirty = true;
             tracked_uris.insert(uri);
+            tracked_uris.insert(abs_uri);
         } else {
             cache.snap.drop_asset(aid);
-            ingest_single_file_into_snapshot(&mut cache.snap, p, Some(aid), &bytes, cur_mtime)?;
+            ingest_single_file_into_snapshot(
+                &mut cache.snap,
+                p,
+                uri.clone(),
+                Some(aid),
+                &bytes,
+                cur_mtime,
+            )?;
             dirty = true;
             tracked_uris.insert(uri);
+            tracked_uris.insert(abs_uri);
         }
     }
 
@@ -109,8 +131,9 @@ pub fn sync_dirty_assets(
         }
         files.sort();
         for file_path in files {
-            let uri = file_path.to_string_lossy().replace('\\', "/");
-            if tracked_uris.contains(&uri) {
+            let uri = normalize_asset_uri(&file_path, Some(&ws_root));
+            let abs_uri = normalize_asset_uri(&file_path, None);
+            if tracked_uris.contains(&uri) || tracked_uris.contains(&abs_uri) {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&file_path) else {
@@ -120,8 +143,16 @@ pub fn sync_dirty_assets(
                 continue;
             }
             let mtime_ms = file_mtime_ms(&file_path);
-            ingest_single_file_into_snapshot(&mut cache.snap, &file_path, None, &bytes, mtime_ms)?;
+            ingest_single_file_into_snapshot(
+                &mut cache.snap,
+                &file_path,
+                uri.clone(),
+                None,
+                &bytes,
+                mtime_ms,
+            )?;
             tracked_uris.insert(uri);
+            tracked_uris.insert(abs_uri);
             dirty = true;
         }
     }
@@ -149,7 +180,13 @@ pub fn sync_single_asset(
         return Ok(false);
     };
 
-    let p = Path::new(&uri);
+    let ws_root = workspace_root_from_db(db_path);
+    let p_buf = if Path::new(&uri).is_relative() {
+        ws_root.join(&uri)
+    } else {
+        PathBuf::from(&uri)
+    };
+    let p = p_buf.as_path();
     let meta = match std::fs::metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -192,7 +229,7 @@ pub fn sync_single_asset(
     }
 
     cache.snap.drop_asset(asset_id);
-    ingest_single_file_into_snapshot(&mut cache.snap, p, Some(asset_id), &bytes, cur_mtime)?;
+    ingest_single_file_into_snapshot(&mut cache.snap, p, uri, Some(asset_id), &bytes, cur_mtime)?;
     save_snapshot(db_path, &cache.snap).map_err(|e| format!("{e:?}"))?;
     cache.refresh_after_save(db_path)?;
     Ok(true)
@@ -300,6 +337,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disc2["projections"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ingest_relative_and_sync_dirty_assets_produces_no_duplicate_assets() {
+        let base = std::env::temp_dir().join("singular_m8_sync_no_dup_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        let file_a = base.join("src").join("lib.rs");
+        std::fs::write(&file_a, "pub fn unique_asset() -> u32 { 7 }\n").unwrap();
+
+        let db_path = base.join(".singular").join("index.db");
+        let mut cache = ServeCache::default();
+        let (ingested, _) =
+            crate::mcp::ingest_path_into_snapshot_in_root(&mut cache.snap, &base, Some(&base))
+                .unwrap();
+        assert_eq!(ingested, 1);
+        assert_eq!(cache.snap.assets.len(), 1);
+        let uri = cache.snap.assets.values().next().unwrap().0.uri.clone();
+        assert_eq!(uri, "src/lib.rs");
+        save_snapshot(&db_path, &cache.snap).unwrap();
+        cache.refresh_after_save(&db_path).unwrap();
+
+        let changed = sync_dirty_assets(&mut cache, &db_path, Duration::ZERO).unwrap();
+        assert!(!changed);
+        assert_eq!(cache.snap.assets.len(), 1);
 
         let _ = std::fs::remove_dir_all(&base);
     }

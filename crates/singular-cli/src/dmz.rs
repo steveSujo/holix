@@ -208,6 +208,7 @@ pub fn write_dmz_report(
     ingest_single_file_into_snapshot(
         &mut snap,
         Path::new(&rel_norm),
+        rel_norm.clone(),
         existing_id,
         markdown.as_bytes(),
         mtime_ms,
