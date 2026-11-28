@@ -95,10 +95,18 @@ private theorem u64_checked_mul_some (a b c : Std.U64)
 
 private theorem u64_checked_div_some (a b c : Std.U64)
     (h : core.num.checked_div_UScalar a b = some c) : c.val = a.val / b.val := by
-  simp only [core.num.checked_div_UScalar, UScalar.div, Option.ofResult] at h
-  split_ifs at h with hb
-  · cases h
-  · cases h; simp [UScalar.val, BitVec.toNat_udiv]
+  have hb : b.val ≠ 0 := by
+    simp only [core.num.checked_div_UScalar, UScalar.div, Option.ofResult] at h
+    split_ifs at h with hne
+    · intro h0
+      simp only [UScalar.val] at h0
+      have hb0 : b.bv = 0 := BitVec.eq_of_toNat_eq (by rw [h0]; rfl)
+      simp [hb0] at hne
+    · cases h
+  obtain ⟨z, hz, hval⟩ := UScalar.div_spec a hb
+  have hdiv : UScalar.div a b = ok z := hz
+  simp only [core.num.checked_div_UScalar, hdiv, Option.ofResult] at h
+  cases h; exact hval
 
 private theorem u64_checked_add_some (a b c : Std.U64)
     (h : core.num.checked_add_UScalar a b = some c) : c.val = a.val + b.val := by
@@ -123,10 +131,18 @@ theorem checked_rgb_len_spec (width height : Std.U32) :
     rename_i h_mul
     have hv : v.val = width.val * height.val := by
       have h1 := u64_checked_mul_some _ _ v h_mul
-      simpa [UScalar.val, BitVec.toNat_setWidth] using h1
+      simp only [UScalar.val, BitVec.toNat_setWidth] at h1
+      have hw : width.bv.toNat % 2 ^ UScalarTy.U64.numBits = width.val :=
+        Nat.mod_eq_of_lt (by have := width.bv.isLt; exact lt_trans this (by decide))
+      have hh : height.bv.toNat % 2 ^ UScalarTy.U64.numBits = height.val :=
+        Nat.mod_eq_of_lt (by have := height.bv.isLt; exact lt_trans this (by decide))
+      rw [hw, hh] at h1
+      exact h1
     have hn : n.val = v.val * 3 := by
       have h2 := u64_checked_mul_some v 3#u64 n hmul
-      simpa [UScalar.val, BitVec.toNat_ofNat] using h2
+      have h3 : (3#u64).val = 3 := rfl
+      rw [h3] at h2
+      exact h2
     simp only
     rw [hn, hv]; ac_rfl
 
@@ -138,12 +154,34 @@ theorem checked_rgb_len_no_panic (width height : Std.U32) :
   | vis _ _ => simp [hm] at h
   | div => simp [hm] at h
 
+private theorem tile_bounds (w h tile_size x y : Std.U32)
+    (htile : 0 < tile_size.val) (hx : x.val < w.val) (hy : y.val < h.val) :
+    let rem_w := UScalar.saturating_sub w x
+    let rem_h := UScalar.saturating_sub h y
+    let tw := if rem_w < tile_size then rem_w else tile_size
+    let th := if rem_h < tile_size then rem_h else tile_size
+    tw.val > 0 ∧ th.val > 0 ∧ x.val + tw.val ≤ w.val ∧ y.val + th.val ≤ h.val := by
+  dsimp only
+  have hsw : (UScalar.saturating_sub w x).val = w.val - x.val := by
+    have hlt : w.val - x.val < 2 ^ 32 := by
+      have := w.bv.isLt
+      exact lt_of_le_of_lt (Nat.sub_le _ _) this
+    simp only [UScalar.saturating_sub, UScalar.val, BitVec.toNat_ofNat, Nat.zero_le, max_eq_right]
+    exact Nat.mod_eq_of_lt hlt
+  have hsh : (UScalar.saturating_sub h y).val = h.val - y.val := by
+    have hlt : h.val - y.val < 2 ^ 32 := by
+      have := h.bv.isLt
+      exact lt_of_le_of_lt (Nat.sub_le _ _) this
+    simp only [UScalar.saturating_sub, UScalar.val, BitVec.toNat_ofNat, Nat.zero_le, max_eq_right]
+    exact Nat.mod_eq_of_lt hlt
+  split_ifs <;> scalar_tac
+
 @[step]
 theorem compute_tile_grid_loop_spec
     (w h tile_size : Std.U32) (out : Slice pdf.tile_geom.TileRect)
     (step_sz x y : Std.U32) (count : Std.Usize)
     (htile : 0 < tile_size.val)
-    (hw : 0 < w.val) (hh : 0 < h.val)
+    (hw : 0 < w.val) (_hh : 0 < h.val)
     (hx : x.val < w.val)
     (hcount : count.val ≤ out.val.length)
     (hprev : ∀ j, j < count.val →
@@ -186,47 +224,70 @@ theorem compute_tile_grid_loop_spec
       · simp only [hcap, ↓reduceIte]
         have hcount1_lt : count1.val < out1.val.length := by scalar_tac
         simp only [core.slice.Slice.get_mut, core.num.Usize.saturating_add, core.num.U32.saturating_sub, lift]
+        have htb := tile_bounds w h tile_size x1 y1 htile hx1 hy1_lt
+        have htw : (if UScalar.saturating_sub w x1 < tile_size then ok (UScalar.saturating_sub w x1) else ok tile_size) =
+            ok (if UScalar.saturating_sub w x1 < tile_size then UScalar.saturating_sub w x1 else tile_size) := by
+          split_ifs <;> rfl
+        have hth : (if UScalar.saturating_sub h y1 < tile_size then ok (UScalar.saturating_sub h y1) else ok tile_size) =
+            ok (if UScalar.saturating_sub h y1 < tile_size then UScalar.saturating_sub h y1 else tile_size) := by
+          split_ifs <;> rfl
         step*
-        all_goals try (split_ifs <;> step*)
-        all_goals try (split_ifs <;> step*)
-        all_goals
-          cases hx_add : x1.checked_add step_sz <;> step* <;>
-          (try split_ifs) <;> step* <;>
-          (try (cases hy_add : y1.checked_add step_sz <;> step*))
-        all_goals
-          try (
-            simp only [WP.spec_ok]
+        rw [htw, hth]
+        step*
+        cases hx_add : x1.checked_add step_sz
+        · step*
+          cases hy_add : y1.checked_add step_sz <;> step*
+          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+            simp only [hs]
             refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
             intro j hj
-            have hj_len : j < out2.val.length := by simp [Slice.set_opt]; scalar_tac
-            refine ⟨hj_len, ?_⟩
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
             by_cases heq : j = count1.val
-            · subst heq
-              simp [Slice.set_opt]
-              scalar_tac
+            · subst heq; simp [Slice.set_opt]; dsimp only at htb; exact htb
             · have hj_prev : j < count1.val := by scalar_tac
-              have : out2.val[j]'hj_len = out1.val[j]'(by omega) := by
-                simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
-              simp only [this]
-              exact (hprev1 j hj_prev).2)
-        all_goals
-          try (
-            have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
-            rw [hs]
-            refine ⟨by simp [Slice.set_opt], by simp [Slice.set_opt]; scalar_tac, ?_, ?_, by simp [Slice.set_opt]; scalar_tac⟩
-            · first | scalar_tac | exact hw
-            · intro j hj
-              have hj_len : j < out2.val.length := by simp [Slice.set_opt]; scalar_tac
-              refine ⟨hj_len, ?_⟩
-              by_cases heq : j = count1.val
-              · subst heq
-                simp [Slice.set_opt]
-                scalar_tac
-              · have hj_prev : j < count1.val := by scalar_tac
-                have : out2.val[j]'hj_len = out1.val[j]'(by omega) := by
-                  simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
-                simp only [this]
-                exact (hprev1 j hj_prev).2)
+              simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
+              exact (hprev1 j hj_prev).2
+          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+            simp only [hs]
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, by simp [Slice.set_opt]; scalar_tac, hw, ?_, by simp [Slice.set_opt]; scalar_tac⟩
+            intro j hj
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
+            by_cases heq : j = count1.val
+            · subst heq; simp [Slice.set_opt]; dsimp only at htb; exact htb
+            · have hj_prev : j < count1.val := by scalar_tac
+              simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
+              exact (hprev1 j hj_prev).2
+        · step*
+          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+            simp only [hs]
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, by simp [Slice.set_opt]; scalar_tac, by scalar_tac, ?_, by simp [Slice.set_opt]; scalar_tac⟩
+            intro j hj
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
+            by_cases heq : j = count1.val
+            · subst heq; simp [Slice.set_opt]; dsimp only at htb; exact htb
+            · have hj_prev : j < count1.val := by scalar_tac
+              simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
+              exact (hprev1 j hj_prev).2
+          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+            simp only [hs]
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
+            intro j hj
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
+            by_cases heq : j = count1.val
+            · subst heq; simp [Slice.set_opt]; dsimp only at htb; exact htb
+            · have hj_prev : j < count1.val := by scalar_tac
+              simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
+              exact (hprev1 j hj_prev).2
+          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+            simp only [hs]
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, by simp [Slice.set_opt]; scalar_tac, hw, ?_, by simp [Slice.set_opt]; scalar_tac⟩
+            intro j hj
+            refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
+            by_cases heq : j = count1.val
+            · subst heq; simp [Slice.set_opt]; dsimp only at htb; exact htb
+            · have hj_prev : j < count1.val := by scalar_tac
+              simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
+              exact (hprev1 j hj_prev).2
     · simp only [hy, ↓reduceIte, WP.spec_ok]
       exact ⟨hcount1, hprev1⟩
   · exact ⟨rfl, hcount, hx, hprev⟩
@@ -273,23 +334,35 @@ theorem scale_coord_spec (origin span : Std.U32) (norm : Std.U16) :
   unfold pdf.tile_geom.scale_coord
   simp only [core.convert.num.FromU64U32.from, core.convert.num.FromU64U16.from, lift]
   step*
-  all_goals try (simp; done)
+  try (simp; done)
   · rename_i h_mul h_div h_add h_max
     simp only [UScalar.cast, UScalar.val, BitVec.toNat_setWidth]
-    have hmax : core.num.U32.MAX.val = 4294967295 := by unfold core.num.U32.MAX; rfl
-    unfold core.num.U32.MAX at h_max
-    have hle : v2.bv.toNat < 2 ^ 32 := by scalar_tac
+    have hle : v2.bv.toNat < 2 ^ 32 := by
+      have h_le_max : ¬ (v2.bv.toNat > 4294967295) := h_max
+      omega
     change (v2.bv.toNat % 2 ^ 32) = _
     rw [Nat.mod_eq_of_lt hle]
     have hv : v.val = span.val * norm.val := by
       have h1 := u64_checked_mul_some _ _ v h_mul
-      simpa [UScalar.val, BitVec.toNat_setWidth] using h1
+      simp only [UScalar.val, BitVec.toNat_setWidth] at h1
+      have hs : span.bv.toNat % 2 ^ UScalarTy.U64.numBits = span.val :=
+        Nat.mod_eq_of_lt (by have := span.bv.isLt; exact lt_trans this (by decide))
+      have hn' : norm.bv.toNat % 2 ^ UScalarTy.U64.numBits = norm.val :=
+        Nat.mod_eq_of_lt (by have := norm.bv.isLt; exact lt_trans this (by decide))
+      rw [hs, hn'] at h1
+      exact h1
     have hv1 : v1.val = v.val / 1000 := by
       have h2 := u64_checked_div_some v 1000#u64 v1 h_div
-      simpa [UScalar.val, BitVec.toNat_ofNat] using h2
+      have h1000 : (1000#u64).val = 1000 := rfl
+      rw [h1000] at h2
+      exact h2
     have hv2 : v2.val = origin.val + v1.val := by
       have h3 := u64_checked_add_some _ v1 v2 h_add
-      simpa [UScalar.val, BitVec.toNat_setWidth] using h3
+      simp only [UScalar.val, BitVec.toNat_setWidth] at h3
+      have ho : origin.bv.toNat % 2 ^ UScalarTy.U64.numBits = origin.val :=
+        Nat.mod_eq_of_lt (by have := origin.bv.isLt; exact lt_trans this (by decide))
+      rw [ho] at h3
+      exact h3
     change v2.val = origin.val + (span.val * norm.val) / 1000
     omega
 
@@ -306,18 +379,25 @@ theorem map_tile_bbox_spec
         bbox.y.val + bbox.height.val ≤ page.height.val) ⦄ := by
   unfold pdf.tile_geom.map_tile_bbox
   split_ifs
-  · step*; refine ⟨fun _ => rfl, fun _ h => by cases h⟩
-  · step*; refine ⟨fun _ => rfl, fun _ h => by cases h⟩
-  · step*; refine ⟨fun _ => rfl, fun _ h => by cases h⟩
-  · step*; refine ⟨fun _ => rfl, fun _ h => by cases h⟩
   · step*
-    all_goals
-      try (simp only [WP.spec_ok]; refine ⟨fun _ => rfl, fun _ h => by cases h⟩; done)
-    all_goals
-      try (dsimp only; split_ifs <;> simp only [WP.spec_ok] <;> try (refine ⟨fun _ => rfl, fun _ h => by cases h⟩; done))
-    refine ⟨fun h => by omega, fun bbox h => ?_⟩
+  · step*
+  · step*
+  · step*
+  · step*
+    have hx2 : (if v2 > page.width then ok page.width else ok v2) = ok (if v2 > page.width then page.width else v2) := by
+      split_ifs <;> rfl
+    have hy2 : (if v3 > page.height then ok page.height else ok v3) = ok (if v3 > page.height then page.height else v3) := by
+      split_ifs <;> rfl
+    rw [hx2, hy2]
+    step*
+    refine ⟨fun h => by scalar_tac, fun bbox h => ?_⟩
     cases h
-    refine ⟨by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac⟩
+    rename_i h_o4 h_o5 _ _
+    simp only [h_o4] at o4_post
+    simp only [h_o5] at o5_post
+    dsimp only
+    split_ifs at o4_post <;> split_ifs at o5_post <;>
+      refine ⟨by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac⟩
 
 theorem map_tile_bbox_no_panic
     (tile : pdf.tile_geom.TileRect) (raw : pdf.tile_geom.MirageBBox)
