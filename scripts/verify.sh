@@ -103,6 +103,7 @@ case "$MODE" in
   lean)
     check_toolchain_parity
     run_lean_specs SingularSpec
+    run_lean_specs SingularProofs
     ;;
   aeneas)
     TARGET_CRATE="singular-core-verified" run_rust

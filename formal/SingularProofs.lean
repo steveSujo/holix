@@ -1,1 +1,7 @@
--- Placeholder root for Epic 4 Aeneas refinement proofs.
+import SingularProofs.CoordsProofs
+import SingularProofs.TokensProofs
+import SingularProofs.CodecProofs
+import SingularProofs.LatticeProofs
+import SingularProofs.RetrievalProofs
+import SingularProofs.PdfProofs
+import SingularProofs.AxiomAudit
