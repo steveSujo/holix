@@ -516,10 +516,44 @@ pub fn ingest_bytes(
         return Ok(asset_id);
     }
 
+    #[cfg(feature = "csv-xlsx")]
+    if ext == "xlsx"
+        || ext == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    {
+        return ingest_xlsx_bytes(
+            snap,
+            asset_id,
+            logical_uri,
+            locator,
+            bytes,
+            immutable,
+            tags,
+            &mut next_proj_id,
+        );
+    }
+
     let text_opt = std::str::from_utf8(bytes).ok();
     let proj_ids = if let Some(text) = text_opt {
         if ext == "yml" || ext == "yaml" || ext == "application/yaml" || ext == "text/yaml" {
             ingest_yaml(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+        } else if cfg!(feature = "csv-xlsx") && (ext == "csv" || ext == "text/csv") {
+            #[cfg(feature = "csv-xlsx")]
+            {
+                ingest_csv(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+            }
+            #[cfg(not(feature = "csv-xlsx"))]
+            {
+                unreachable!()
+            }
+        } else if cfg!(feature = "email") && (ext == "eml" || ext == "message/rfc822") {
+            #[cfg(feature = "email")]
+            {
+                ingest_eml(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+            }
+            #[cfg(not(feature = "email"))]
+            {
+                unreachable!()
+            }
         } else {
             #[cfg(feature = "tree-sitter-ast")]
             {
@@ -608,6 +642,438 @@ pub fn ingest_bytes(
         }
     }
     Ok(asset_id)
+}
+
+#[cfg(feature = "csv-xlsx")]
+#[allow(clippy::too_many_arguments)]
+fn ingest_xlsx_bytes(
+    snap: &mut crate::persist::IndexSnapshot,
+    asset_id: u64,
+    logical_uri: String,
+    locator: Option<String>,
+    bytes: &[u8],
+    immutable: bool,
+    tags: std::collections::BTreeMap<String, String>,
+    next_proj_id: &mut u32,
+) -> Result<u64, IngestError> {
+    use calamine::{Data, Reader};
+    let asset = AssetRecord {
+        asset_id,
+        modality: Modality::Binary,
+        payload_len: bytes.len() as u64,
+        uri: logical_uri.clone(),
+        mtime_ms: 0,
+        locator,
+        immutable,
+        tags,
+    };
+    let hash = crate::persist::content_hash_64(bytes);
+    snap.assets.insert(asset_id, (asset, hash));
+
+    let mut inserted = false;
+    if let Ok(mut workbook) = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes)) {
+        let sheet_names = workbook.sheet_names().to_vec();
+        for sheet_name in sheet_names {
+            if let Ok(range) = workbook.worksheet_range(&sheet_name) {
+                let rows: Vec<Vec<String>> = range
+                    .rows()
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| match cell {
+                                Data::Empty => String::new(),
+                                other => other.to_string(),
+                            })
+                            .collect()
+                    })
+                    .filter(|r: &Vec<String>| r.iter().any(|c| !c.trim().is_empty()))
+                    .collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                let header = rows[0].join(" | ");
+                let chunk_size = 50usize;
+                for (chunk_idx, chunk) in rows.chunks(chunk_size).enumerate() {
+                    let start_row = chunk_idx * chunk_size + 1;
+                    let end_row = start_row + chunk.len() - 1;
+                    let mut preview = String::new();
+                    for r in chunk {
+                        let line = r
+                            .iter()
+                            .filter(|c| !c.trim().is_empty())
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !line.is_empty() {
+                            if !preview.is_empty() {
+                                preview.push_str(" ; ");
+                            }
+                            preview.push_str(&line);
+                            if preview.len() >= 140 {
+                                break;
+                            }
+                        }
+                    }
+                    let label = make_projection_label(&format!(
+                        "sheet:{sheet_name} rows:{start_row}-{end_row} | {header} | {preview}"
+                    ));
+                    let proj_id = *next_proj_id;
+                    *next_proj_id += 1;
+                    snap.projections.insert(
+                        proj_id,
+                        FoldedProjection {
+                            id: proj_id,
+                            asset_id,
+                            modality: Modality::Binary,
+                            extractor_id: 1,
+                            coord: Coordinate::BinarySpan {
+                                byte_offset: 0,
+                                length: bytes.len() as u64,
+                            },
+                            layer_tokens: vec![estimate_text_tokens(preview.len().max(32))],
+                            kinds: vec![TokenKind::Semantic],
+                            label,
+                        },
+                    );
+                    inserted = true;
+                }
+            }
+        }
+    }
+
+    if !inserted {
+        let proj_id = *next_proj_id;
+        *next_proj_id += 1;
+        snap.projections.insert(
+            proj_id,
+            FoldedProjection {
+                id: proj_id,
+                asset_id,
+                modality: Modality::Binary,
+                extractor_id: 1,
+                coord: Coordinate::BinarySpan {
+                    byte_offset: 0,
+                    length: bytes.len() as u64,
+                },
+                layer_tokens: vec![estimate_text_tokens(bytes.len())],
+                kinds: vec![TokenKind::OpaqueTransport],
+                label: make_projection_label(&format!("xlsx:{logical_uri}")),
+            },
+        );
+    }
+
+    Ok(asset_id)
+}
+
+#[cfg(feature = "csv-xlsx")]
+fn ingest_csv(
+    store: &mut IndexStore,
+    asset_id: u64,
+    uri: String,
+    extractor_id: u32,
+    text: &str,
+    next_proj_id: &mut u32,
+) -> Result<Vec<u32>, IngestError> {
+    if text.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+    store.register_asset(AssetRecord {
+        asset_id,
+        modality: Modality::Text,
+        payload_len: text.len() as u64,
+        uri: uri.clone(),
+        mtime_ms: 0,
+        locator: None,
+        immutable: false,
+        tags: std::collections::BTreeMap::new(),
+    })?;
+
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let len = raw_line.len();
+        let trimmed = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        if !trimmed.trim().is_empty() {
+            lines.push((offset, len, trimmed));
+        }
+        offset += len;
+    }
+    if lines.is_empty() {
+        return ingest_markdown_or_code(
+            store,
+            asset_id,
+            uri,
+            Modality::Text,
+            extractor_id,
+            text,
+            next_proj_id,
+        );
+    }
+
+    let header = lines[0].2;
+    let mut ids = Vec::new();
+    let chunk_size = 50usize;
+    for (chunk_idx, chunk) in lines.chunks(chunk_size).enumerate() {
+        let start_row = chunk_idx * chunk_size + 1;
+        let end_row = start_row + chunk.len() - 1;
+        let start_byte = chunk.first().map(|x| x.0).unwrap_or(0);
+        let last = chunk.last().copied().unwrap_or((0, 0, ""));
+        let end_byte = last.0 + last.1;
+        let span_len = end_byte.saturating_sub(start_byte);
+        let preview: String = chunk
+            .iter()
+            .map(|x| x.2)
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        let proj_id = *next_proj_id;
+        *next_proj_id += 1;
+        store.insert_projection(FoldedProjection {
+            id: proj_id,
+            asset_id,
+            modality: Modality::Text,
+            extractor_id,
+            coord: Coordinate::TextRange {
+                start_char: start_byte as u64,
+                end_char: end_byte as u64,
+            },
+            layer_tokens: vec![estimate_text_tokens(span_len)],
+            kinds: vec![TokenKind::Semantic],
+            label: make_projection_label(&format!(
+                "csv rows:{start_row}-{end_row} | {header} | {preview}"
+            )),
+        })?;
+        ids.push(proj_id);
+    }
+    Ok(ids)
+}
+
+#[cfg(feature = "email")]
+fn parse_rfc5322_headers(header_block: &str) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for raw_line in header_block.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(last) = headers.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+        } else if let Some((name, val)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), val.trim().to_string()));
+        }
+    }
+    headers
+}
+
+#[cfg(feature = "email")]
+fn extract_mime_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("boundary=")
+            .or_else(|| trimmed.strip_prefix("BOUNDARY="))
+        {
+            return Some(rest.trim_matches('"').trim_matches('\'').to_string());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "email")]
+fn ingest_eml(
+    store: &mut IndexStore,
+    asset_id: u64,
+    uri: String,
+    extractor_id: u32,
+    text: &str,
+    next_proj_id: &mut u32,
+) -> Result<Vec<u32>, IngestError> {
+    if text.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+    store.register_asset(AssetRecord {
+        asset_id,
+        modality: Modality::Text,
+        payload_len: text.len() as u64,
+        uri: uri.clone(),
+        mtime_ms: 0,
+        locator: None,
+        immutable: false,
+        tags: std::collections::BTreeMap::new(),
+    })?;
+
+    let (header_end, body_start) = if let Some(pos) = text.find("\r\n\r\n") {
+        (pos, pos + 4)
+    } else if let Some(pos) = text.find("\n\n") {
+        (pos, pos + 2)
+    } else {
+        (text.len(), text.len())
+    };
+
+    let header_block = &text[..header_end];
+    let headers = parse_rfc5322_headers(header_block);
+    let get_hdr = |key: &str| -> String {
+        headers
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    let from = get_hdr("from");
+    let to = get_hdr("to");
+    let subject = get_hdr("subject");
+    let date = get_hdr("date");
+    let content_type = get_hdr("content-type");
+    let cte = get_hdr("content-transfer-encoding").to_ascii_lowercase();
+
+    let mut ids = Vec::new();
+    let hdr_proj_id = *next_proj_id;
+    *next_proj_id += 1;
+    store.insert_projection(FoldedProjection {
+        id: hdr_proj_id,
+        asset_id,
+        modality: Modality::Text,
+        extractor_id,
+        coord: Coordinate::TextRange {
+            start_char: 0,
+            end_char: header_end.max(1) as u64,
+        },
+        layer_tokens: vec![estimate_text_tokens(header_end.max(1))],
+        kinds: vec![TokenKind::Semantic],
+        label: make_projection_label(&format!(
+            "email:headers | From: {from} | To: {to} | Subject: {subject} | Date: {date}"
+        )),
+    })?;
+    ids.push(hdr_proj_id);
+
+    if body_start >= text.len() {
+        return Ok(ids);
+    }
+    let body = &text[body_start..];
+
+    if let Some(boundary) = extract_mime_boundary(&content_type) {
+        let delim = format!("--{boundary}");
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = body[search_from..].find(&delim) {
+            let part_start = search_from + rel_pos + delim.len();
+            if body[part_start..].starts_with("--") {
+                break;
+            }
+            let next_rel = body[part_start..].find(&delim);
+            let part_end = next_rel
+                .map(|n| part_start + n)
+                .unwrap_or(body.len());
+            let part_slice = body[part_start..part_end].trim_start_matches(&['\r', '\n'][..]);
+            let (p_hdr_end, p_body_start) = if let Some(p) = part_slice.find("\r\n\r\n") {
+                (p, p + 4)
+            } else if let Some(p) = part_slice.find("\n\n") {
+                (p, p + 2)
+            } else {
+                (0, 0)
+            };
+            let p_headers = parse_rfc5322_headers(&part_slice[..p_hdr_end]);
+            let p_cte = p_headers
+                .iter()
+                .find(|(k, _)| k == "content-transfer-encoding")
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .unwrap_or_default();
+            let p_ct = p_headers
+                .iter()
+                .find(|(k, _)| k == "content-type")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+
+            let abs_part_offset = body_start + part_start + p_body_start;
+            let abs_part_len = part_slice.len().saturating_sub(p_body_start);
+
+            if p_cte == "base64" {
+                let stub_id = *next_proj_id;
+                *next_proj_id += 1;
+                store.insert_projection(FoldedProjection {
+                    id: stub_id,
+                    asset_id,
+                    modality: Modality::Text,
+                    extractor_id,
+                    coord: Coordinate::TextRange {
+                        start_char: abs_part_offset as u64,
+                        end_char: (abs_part_offset + abs_part_len.max(1)) as u64,
+                    },
+                    layer_tokens: vec![estimate_text_tokens(32)],
+                    kinds: vec![TokenKind::OpaqueTransport],
+                    label: make_projection_label(&format!("email:attachment-base64 ({p_ct})")),
+                })?;
+                ids.push(stub_id);
+            } else if abs_part_len > 0 {
+                let part_body = &part_slice[p_body_start..];
+                let preview: String = part_body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let body_id = *next_proj_id;
+                *next_proj_id += 1;
+                store.insert_projection(FoldedProjection {
+                    id: body_id,
+                    asset_id,
+                    modality: Modality::Text,
+                    extractor_id,
+                    coord: Coordinate::TextRange {
+                        start_char: abs_part_offset as u64,
+                        end_char: (abs_part_offset + abs_part_len) as u64,
+                    },
+                    layer_tokens: vec![estimate_text_tokens(abs_part_len)],
+                    kinds: vec![TokenKind::Semantic],
+                    label: make_projection_label(&format!("email:body | {preview}")),
+                })?;
+                ids.push(body_id);
+            }
+            search_from = part_end;
+        }
+    } else if cte == "base64" {
+        let stub_id = *next_proj_id;
+        *next_proj_id += 1;
+        store.insert_projection(FoldedProjection {
+            id: stub_id,
+            asset_id,
+            modality: Modality::Text,
+            extractor_id,
+            coord: Coordinate::TextRange {
+                start_char: body_start as u64,
+                end_char: (body_start + body.len().max(1)) as u64,
+            },
+            layer_tokens: vec![estimate_text_tokens(32)],
+            kinds: vec![TokenKind::OpaqueTransport],
+            label: make_projection_label("email:attachment-base64"),
+        })?;
+        ids.push(stub_id);
+    } else {
+        let preview: String = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body_id = *next_proj_id;
+        *next_proj_id += 1;
+        store.insert_projection(FoldedProjection {
+            id: body_id,
+            asset_id,
+            modality: Modality::Text,
+            extractor_id,
+            coord: Coordinate::TextRange {
+                start_char: body_start as u64,
+                end_char: (body_start + body.len().max(1)) as u64,
+            },
+            layer_tokens: vec![estimate_text_tokens(body.len().max(1))],
+            kinds: vec![TokenKind::Semantic],
+            label: make_projection_label(&format!("email:body | {preview}")),
+        })?;
+        ids.push(body_id);
+    }
+
+    Ok(ids)
 }
 
 #[cfg(test)]
