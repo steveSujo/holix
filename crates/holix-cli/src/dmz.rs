@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use singular_rs::persist::{content_hash_64, load_snapshot, save_snapshot, IndexSnapshot};
+use holix_rs::persist::{content_hash_64, load_snapshot, save_snapshot, IndexSnapshot};
 
 use crate::mcp::ingest_single_file_into_snapshot;
 use crate::sync::file_mtime_ms;
@@ -62,23 +62,23 @@ pub struct ReportWritten {
 pub fn init_dmz_repo(root: &Path) -> Result<(), String> {
     std::fs::create_dir_all(root.join("crates")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(root.join("resolved")).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(root.join(".singular")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(root.join(".holix")).map_err(|e| e.to_string())?;
 
     let gitignore = root.join(".gitignore");
     if !gitignore.exists() {
-        std::fs::write(&gitignore, ".singular/\n").map_err(|e| e.to_string())?;
+        std::fs::write(&gitignore, ".holix/\n").map_err(|e| e.to_string())?;
     }
 
     let readme = root.join("README.md");
     if !readme.exists() {
         std::fs::write(
             &readme,
-            "# Singular Global DMZ\n\nCross-repo notes and issue reports indexed by Singular.\n",
+            "# Holix Global DMZ\n\nCross-repo notes and issue reports indexed by Holix.\n",
         )
         .map_err(|e| e.to_string())?;
     }
 
-    let db_path = root.join(".singular").join("index.db");
+    let db_path = root.join(".holix").join("index.db");
     if !db_path.exists() {
         let mut snap = IndexSnapshot::default();
         snap.roots.insert(".".to_string());
@@ -142,7 +142,7 @@ fn atomic_write_file(dest: &Path, content: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically writes a DMZ Markdown report and auto-ingests it into `<dmz_root>/.singular/index.db`.
+/// Atomically writes a DMZ Markdown report and auto-ingests it into `<dmz_root>/.holix/index.db`.
 /// Fails closed whenever `readonly == true`.
 pub fn write_dmz_report(
     dmz_alias: &str,
@@ -189,7 +189,7 @@ pub fn write_dmz_report(
 
     atomic_write_file(&abs_path, markdown.as_bytes())?;
 
-    let db_path = dmz_root.join(".singular").join("index.db");
+    let db_path = dmz_root.join(".holix").join("index.db");
     let mut snap = if db_path.exists() {
         load_snapshot(&db_path).map_err(|e| format!("{e:?}"))?
     } else {
@@ -227,7 +227,7 @@ pub fn write_dmz_report(
                 .find(|p| p.asset_id == aid)
                 .map(|p| format_projection_ref(dmz_alias, &rel_norm, p.coord))
         })
-        .unwrap_or_else(|| format!("singular://{dmz_alias}/{rel_norm}"));
+        .unwrap_or_else(|| format!("holix://{dmz_alias}/{rel_norm}"));
 
     Ok(ReportWritten {
         id: report_id,
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn scaffolds_dmz_writes_report_and_blocks_readonly_mounts() {
-        let base = std::env::temp_dir().join("singular_m8_4_dmz_tests");
+        let base = std::env::temp_dir().join("holix_m8_4_dmz_tests");
         let _ = std::fs::remove_dir_all(&base);
         let dmz_root = base.join("dmz");
 
@@ -253,11 +253,11 @@ mod tests {
         assert!(dmz_root.join("crates").is_dir());
         assert!(dmz_root.join("resolved").is_dir());
         assert!(dmz_root.join(".gitignore").is_file());
-        assert!(dmz_root.join(".singular").join("index.db").is_file());
+        assert!(dmz_root.join(".holix").join("index.db").is_file());
 
         let req = ReportRequest {
             id: Some("issue-001".to_string()),
-            target: "singular://crate-a/src/lib.rs#b:0-42".to_string(),
+            target: "holix://crate-a/src/lib.rs#b:0-42".to_string(),
             reported_from: "cli-b".to_string(),
             status: ReportStatus::Open,
             title: "Tile edge panic".to_string(),
@@ -276,12 +276,12 @@ mod tests {
         // Write succeed on readonly = false, quotes YAML, and auto-ingests relative URI.
         let written = write_dmz_report("dmz", &dmz_root, false, &req).expect("write open report");
         assert_eq!(written.rel_path, "crates/crate-a/issue-001.md");
-        assert!(written.dmz_ref.starts_with("singular://dmz/crates/crate-a/issue-001.md#"));
+        assert!(written.dmz_ref.starts_with("holix://dmz/crates/crate-a/issue-001.md#"));
         let disk_md = std::fs::read_to_string(&written.abs_path).unwrap();
-        assert!(disk_md.contains("target: \"singular://crate-a/src/lib.rs#b:0-42\""));
+        assert!(disk_md.contains("target: \"holix://crate-a/src/lib.rs#b:0-42\""));
         assert!(disk_md.contains("status: \"open\""));
 
-        let snap = load_snapshot(&dmz_root.join(".singular").join("index.db")).unwrap();
+        let snap = load_snapshot(&dmz_root.join(".holix").join("index.db")).unwrap();
         assert!(snap
             .assets
             .values()

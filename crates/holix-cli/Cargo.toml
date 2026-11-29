@@ -1,17 +1,17 @@
 [package]
-name = "singular-cli"
+name = "holix-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "singular"
+name = "holix"
 path = "src/main.rs"
 
 [dependencies]
-singular-core-verified = { path = "../singular-core-verified" }
-singular-pdf-rs = { path = "../singular-pdf-rs" }
-singular-rs = { path = "../singular-rs", features = ["sqlite"] }
+holix-core-verified = { path = "../holix-core-verified" }
+holix-pdf-rs = { path = "../holix-pdf-rs" }
+holix-rs = { path = "../holix-rs", features = ["sqlite"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

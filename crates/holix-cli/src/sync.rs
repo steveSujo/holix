@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use singular_rs::persist::{content_hash_64, save_snapshot};
+use holix_rs::persist::{content_hash_64, save_snapshot};
 
 use crate::mcp::{
     collect_files, ingest_single_file_into_snapshot, normalize_asset_uri, workspace_root_from_db,
@@ -243,11 +243,11 @@ mod tests {
 
     use super::sync_dirty_assets;
     use crate::mcp::{handle_tool_call, ingest_path_into_snapshot, ServeCache};
-    use singular_rs::persist::save_snapshot;
+    use holix_rs::persist::save_snapshot;
 
     #[test]
     fn discover_auto_syncs_edited_and_deleted_files() {
-        let base = std::env::temp_dir().join("singular_m8_sync_discover_test");
+        let base = std::env::temp_dir().join("holix_m8_sync_discover_test");
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("src");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -256,14 +256,14 @@ mod tests {
         std::fs::write(&file_a, "pub fn alpha_old() -> u32 { 1 }\n").unwrap();
         std::fs::write(&file_b, "pub fn beta_keep() -> u32 { 2 }\n").unwrap();
 
-        let db_path = base.join(".singular").join("index.db");
+        let db_path = base.join(".holix").join("index.db");
         let mut cache = ServeCache::default();
         let (ingested, _) = ingest_path_into_snapshot(&mut cache.snap, &src_dir).unwrap();
         assert_eq!(ingested, 2);
         save_snapshot(&db_path, &cache.snap).unwrap();
         cache.refresh_after_save(&db_path).unwrap();
 
-        // Edit file_a and delete file_b on disk without calling singular_ingest.
+        // Edit file_a and delete file_b on disk without calling holix_ingest.
         std::fs::write(&file_a, "pub fn alpha_new() -> u32 { 99 }\n").unwrap();
         std::fs::remove_file(&file_b).unwrap();
 
@@ -273,7 +273,7 @@ mod tests {
         let res = handle_tool_call(
             &db_path,
             &mut cache,
-            "singular_discover",
+            "holix_discover",
             &json!({ "query": "alpha_new", "max_token_budget": 256 }),
         )
         .unwrap();
@@ -284,7 +284,7 @@ mod tests {
         let deleted = handle_tool_call(
             &db_path,
             &mut cache,
-            "singular_discover",
+            "holix_discover",
             &json!({ "query": "beta_keep", "max_token_budget": 256 }),
         )
         .unwrap();
@@ -295,13 +295,13 @@ mod tests {
 
     #[test]
     fn hydrate_returns_stale_projection_reindexed_on_disk_edit() {
-        let base = std::env::temp_dir().join("singular_m8_sync_hydrate_test");
+        let base = std::env::temp_dir().join("holix_m8_sync_hydrate_test");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let file_a = base.join("lib.rs");
         std::fs::write(&file_a, "pub fn old_sig() {}\n").unwrap();
 
-        let db_path = base.join(".singular").join("index.db");
+        let db_path = base.join(".holix").join("index.db");
         let mut cache = ServeCache::default();
         ingest_path_into_snapshot(&mut cache.snap, &file_a).unwrap();
         save_snapshot(&db_path, &cache.snap).unwrap();
@@ -310,7 +310,7 @@ mod tests {
         let disc = handle_tool_call(
             &db_path,
             &mut cache,
-            "singular_discover",
+            "holix_discover",
             &json!({ "query": "old_sig", "max_token_budget": 256 }),
         )
         .unwrap();
@@ -322,7 +322,7 @@ mod tests {
         let err = handle_tool_call(
             &db_path,
             &mut cache,
-            "singular_hydrate",
+            "holix_hydrate",
             &json!({ "proj_id": proj_id }),
         )
         .unwrap_err();
@@ -332,7 +332,7 @@ mod tests {
         let disc2 = handle_tool_call(
             &db_path,
             &mut cache,
-            "singular_discover",
+            "holix_discover",
             &json!({ "query": "new_sig", "max_token_budget": 256 }),
         )
         .unwrap();
@@ -343,13 +343,13 @@ mod tests {
 
     #[test]
     fn ingest_relative_and_sync_dirty_assets_produces_no_duplicate_assets() {
-        let base = std::env::temp_dir().join("singular_m8_sync_no_dup_test");
+        let base = std::env::temp_dir().join("holix_m8_sync_no_dup_test");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("src")).unwrap();
         let file_a = base.join("src").join("lib.rs");
         std::fs::write(&file_a, "pub fn unique_asset() -> u32 { 7 }\n").unwrap();
 
-        let db_path = base.join(".singular").join("index.db");
+        let db_path = base.join(".holix").join("index.db");
         let mut cache = ServeCache::default();
         let (ingested, _) =
             crate::mcp::ingest_path_into_snapshot_in_root(&mut cache.snap, &base, Some(&base))

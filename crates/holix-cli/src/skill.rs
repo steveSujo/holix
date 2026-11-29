@@ -1,4 +1,4 @@
-/// Renders the version-stamped `SKILL.md` for `singular skill`.
+/// Renders the version-stamped `SKILL.md` for `holix skill`.
 pub fn render_skill() -> String {
     format!(
         include_str!("skill_template.md"),
@@ -15,14 +15,14 @@ mod tests {
         let rendered = render_skill();
         assert!(rendered.contains(env!("CARGO_PKG_VERSION")));
         for tool in [
-            "singular_ingest",
-            "singular_discover",
-            "singular_unfold",
-            "singular_hydrate",
-            "singular_annotate",
-            "singular_concepts",
-            "singular_report",
-            "singular://",
+            "holix_ingest",
+            "holix_discover",
+            "holix_unfold",
+            "holix_hydrate",
+            "holix_annotate",
+            "holix_concepts",
+            "holix_report",
+            "holix://",
         ] {
             assert!(rendered.contains(tool), "missing tool {tool} in SKILL.md");
         }

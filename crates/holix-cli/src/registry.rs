@@ -22,9 +22,9 @@ impl MountEntry {
         PathBuf::from(&self.path)
     }
 
-    /// Returns the mounted repository's `.singular/index.db` path.
+    /// Returns the mounted repository's `.holix/index.db` path.
     pub fn db_path(&self) -> PathBuf {
-        self.root_path().join(".singular").join("index.db")
+        self.root_path().join(".holix").join("index.db")
     }
 }
 
@@ -76,15 +76,15 @@ pub fn normalize_mount_path(path: &Path) -> Result<String, String> {
     Ok(stripped.replace('\\', "/"))
 }
 
-/// Returns `~/.singular/registry.toml` when `USERPROFILE` or `HOME` is set.
+/// Returns `~/.holix/registry.toml` when `USERPROFILE` or `HOME` is set.
 pub fn global_registry_path() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(home).join(".singular").join("registry.toml"))
+    Some(PathBuf::from(home).join(".holix").join("registry.toml"))
 }
 
-/// Returns `<workspace>/.singular/mounts.toml`.
+/// Returns `<workspace>/.holix/mounts.toml`.
 pub fn local_mounts_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".singular").join("mounts.toml")
+    workspace_root.join(".holix").join("mounts.toml")
 }
 
 /// Reads one `MountConfig` TOML file, returning an empty config when absent.
@@ -145,11 +145,11 @@ mod tests {
     use super::{
         load_merged_mounts, normalize_mount_path, upsert_mount, validate_alias, MountEntry,
     };
-    use singular_core_verified::coords::Modality;
-    use singular_rs::persist::{
+    use holix_core_verified::coords::Modality;
+    use holix_rs::persist::{
         content_hash_64, load_snapshot_readonly, save_snapshot, IndexSnapshot,
     };
-    use singular_rs::store::AssetRecord;
+    use holix_rs::store::AssetRecord;
 
     #[test]
     fn validates_aliases_and_strips_verbatim_prefix() {
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn loads_global_and_local_mounts_and_opens_readonly_wal() {
-        let base = std::env::temp_dir().join("singular_m8_registry_test");
+        let base = std::env::temp_dir().join("holix_m8_registry_test");
         let _ = std::fs::remove_dir_all(&base);
         let upstream = base.join("crate-a");
         let dmz = base.join("dmz");
@@ -181,7 +181,7 @@ mod tests {
         std::fs::create_dir_all(&local_ws).unwrap();
 
         let global_cfg = base.join("global_registry.toml");
-        let local_cfg = local_ws.join(".singular").join("mounts.toml");
+        let local_cfg = local_ws.join(".holix").join("mounts.toml");
 
         upsert_mount(
             &global_cfg,

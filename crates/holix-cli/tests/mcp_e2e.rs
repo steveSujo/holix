@@ -5,20 +5,20 @@ use serde_json::Value;
 
 #[test]
 fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
-    let base = std::env::temp_dir().join("singular_m7_e2e_workspace");
+    let base = std::env::temp_dir().join("holix_m7_e2e_workspace");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
     let rs_path = base.join("lib.rs");
     let md_path = base.join("notes.md");
     let pdf_path = base.join("paper.pdf");
-    let db_path = base.join(".singular").join("index.db");
+    let db_path = base.join(".holix").join("index.db");
 
     std::fs::write(&rs_path, "pub fn answer() -> u32 {\n    42\n}\n").unwrap();
     std::fs::write(&md_path, "# Spec\nAnswer is 42.\n").unwrap();
     std::fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n").unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_singular");
+    let exe = env!("CARGO_BIN_EXE_holix");
     let mut child = Command::new(exe)
         .arg("--db")
         .arg(&db_path)
@@ -32,12 +32,12 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
     let requests = [
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
         serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
-        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"singular_ingest","arguments":{"path":base}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"singular_discover","arguments":{"query":"answer","max_token_budget":512}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"singular_unfold","arguments":{"requested_depth":2,"max_token_budget":512}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"singular_hydrate","arguments":{"proj_id":1}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"singular_hydrate","arguments":{"proj_id":1,"discovery_mode":true}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"singular_annotate","arguments":{"author":"e2e","summary":"Verified","concept_node_id":1,"concept_rank":1,"concept_label":"Answer","evidence_proj_ids":[1]}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"holix_ingest","arguments":{"path":base}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"holix_discover","arguments":{"query":"answer","max_token_budget":512}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"holix_unfold","arguments":{"requested_depth":2,"max_token_budget":512}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"holix_hydrate","arguments":{"proj_id":1}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"holix_hydrate","arguments":{"proj_id":1,"discovery_mode":true}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"holix_annotate","arguments":{"author":"e2e","summary":"Verified","concept_node_id":1,"concept_rank":1,"concept_label":"Answer","evidence_proj_ids":[1]}}}),
     ];
 
     {
@@ -103,7 +103,7 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
 
 #[test]
 fn routes_discover_unfold_and_hydrate_across_mounted_repos() {
-    let base = std::env::temp_dir().join("singular_m8_3_federated_e2e");
+    let base = std::env::temp_dir().join("holix_m8_3_federated_e2e");
     let _ = std::fs::remove_dir_all(&base);
     let crate_a = base.join("crate-a");
     let cli_b = base.join("cli-b");
@@ -123,7 +123,7 @@ fn routes_discover_unfold_and_hydrate_across_mounted_repos() {
     )
     .unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_singular");
+    let exe = env!("CARGO_BIN_EXE_holix");
 
     // Ingest crate-a with relative path inside crate_a CWD to test cross-workspace relative hydration.
     let status_a = Command::new(exe)
@@ -169,10 +169,10 @@ fn routes_discover_unfold_and_hydrate_across_mounted_repos() {
         .unwrap();
 
     let requests = [
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"singular_annotate","arguments":{"author":"e2e","summary":"Upstream helper note","concept_node_id":1,"concept_rank":1,"concept_label":"UpstreamLink","evidence_proj_ids":[1]}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"singular_discover","arguments":{"include_mounts":true,"max_token_budget":512}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"singular_hydrate","arguments":{"ref":"singular://crate-a/src/lib.rs#upstream_helper"}}}),
-        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"singular_discover","arguments":{"repo":"local","ref":"singular://crate-a/src/lib.rs#upstream_helper"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"holix_annotate","arguments":{"author":"e2e","summary":"Upstream helper note","concept_node_id":1,"concept_rank":1,"concept_label":"UpstreamLink","evidence_proj_ids":[1]}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_discover","arguments":{"include_mounts":true,"max_token_budget":512}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"holix_hydrate","arguments":{"ref":"holix://crate-a/src/lib.rs#upstream_helper"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"holix_discover","arguments":{"repo":"local","ref":"holix://crate-a/src/lib.rs#upstream_helper"}}}),
     ];
 
     {
@@ -194,9 +194,9 @@ fn routes_discover_unfold_and_hydrate_across_mounted_repos() {
         serde_json::from_str(discover["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let projs = d_payload["projections"].as_array().unwrap();
     assert!(projs.iter().any(|p| p["repo"] == "local"
-        && p["ref"].as_str().unwrap().starts_with("singular://local/")));
+        && p["ref"].as_str().unwrap().starts_with("holix://local/")));
     assert!(projs.iter().any(|p| p["repo"] == "crate-a"
-        && p["ref"].as_str().unwrap().starts_with("singular://crate-a/")));
+        && p["ref"].as_str().unwrap().starts_with("holix://crate-a/")));
     assert_eq!(d_payload["concepts"][0]["label"], "UpstreamLink");
     assert_eq!(d_payload["blackboard"][0]["summary"], "Upstream helper note");
     assert_eq!(d_payload["skipped_mounts"][0], "unindexed");
@@ -218,7 +218,7 @@ fn routes_discover_unfold_and_hydrate_across_mounted_repos() {
 
 #[test]
 fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
-    let base = std::env::temp_dir().join("singular_m8_5_full_dmz_e2e");
+    let base = std::env::temp_dir().join("holix_m8_5_full_dmz_e2e");
     let _ = std::fs::remove_dir_all(&base);
     let crate_a = base.join("crate-a");
     let cli_b = base.join("cli-b");
@@ -237,7 +237,7 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
     )
     .unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_singular");
+    let exe = env!("CARGO_BIN_EXE_holix");
 
     assert!(Command::new(exe)
         .current_dir(&crate_a)
@@ -288,10 +288,10 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "singular_report",
+                "name": "holix_report",
                 "arguments": {
                     "id": "tile-edge-01",
-                    "target": "singular://crate-a/src/lib.rs#tile_edge_guard",
+                    "target": "holix://crate-a/src/lib.rs#tile_edge_guard",
                     "reported_from": "cli-b",
                     "status": "open",
                     "title": "Tile Edge Guard",
@@ -304,10 +304,10 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "singular_report",
+                "name": "holix_report",
                 "arguments": {
                     "repo": "crate-a",
-                    "target": "singular://crate-a/src/lib.rs#tile_edge_guard",
+                    "target": "holix://crate-a/src/lib.rs#tile_edge_guard",
                     "body": "Must fail closed on readonly mount."
                 }
             }
@@ -317,7 +317,7 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "singular_discover",
+                "name": "holix_discover",
                 "arguments": {
                     "include_mounts": true,
                     "max_token_budget": 512
@@ -329,9 +329,9 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "singular_hydrate",
+                "name": "holix_hydrate",
                 "arguments": {
-                    "ref": "singular://crate-a/src/lib.rs#tile_edge_guard"
+                    "ref": "holix://crate-a/src/lib.rs#tile_edge_guard"
                 }
             }
         }),
@@ -340,9 +340,9 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
             "id": 5,
             "method": "tools/call",
             "params": {
-                "name": "singular_hydrate",
+                "name": "holix_hydrate",
                 "arguments": {
-                    "ref": "singular://dmz/crates/crate-a/tile-edge-01.md#target"
+                    "ref": "holix://dmz/crates/crate-a/tile-edge-01.md#target"
                 }
             }
         }),
@@ -395,14 +395,14 @@ fn e2e_federated_mounts_dmz_report_and_uri_hydrate() {
     assert!(hd_payload["text"]
         .as_str()
         .unwrap()
-        .contains("singular://crate-a/src/lib.rs#tile_edge_guard"));
+        .contains("holix://crate-a/src/lib.rs#tile_edge_guard"));
 
     let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
-fn yaml_slicer_and_singular_concepts_roundtrip() {
-    let base = std::env::temp_dir().join("singular_m8_2b_3b_e2e");
+fn yaml_slicer_and_holix_concepts_roundtrip() {
+    let base = std::env::temp_dir().join("holix_m8_2b_3b_e2e");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("tasks")).unwrap();
     std::fs::write(
@@ -420,7 +420,7 @@ stories:
     )
     .unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_singular");
+    let exe = env!("CARGO_BIN_EXE_holix");
     assert!(Command::new(exe)
         .current_dir(&base)
         .args(["ingest", "."])
@@ -444,7 +444,7 @@ stories:
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "singular_discover",
+                "name": "holix_discover",
                 "arguments": { "query": "TASK-M8-009", "max_token_budget": 256 }
             }
         }),
@@ -453,7 +453,7 @@ stories:
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "singular_annotate",
+                "name": "holix_annotate",
                 "arguments": {
                     "author": "agent-m8",
                     "summary": "Verified YAML task slicing",
@@ -470,8 +470,8 @@ stories:
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "singular_concepts",
-                "arguments": { "ref": "singular://local/@concept/YamlTaskSlicer" }
+                "name": "holix_concepts",
+                "arguments": { "ref": "holix://local/@concept/YamlTaskSlicer" }
             }
         }),
     ];
@@ -500,7 +500,7 @@ stories:
     assert!(projs[0]["ref"]
         .as_str()
         .unwrap()
-        .starts_with("singular://local/tasks/epic_test.yml#b:"));
+        .starts_with("holix://local/tasks/epic_test.yml#b:"));
 
     let concepts: Value = serde_json::from_str(lines[2]).unwrap();
     let concepts_payload: Value =

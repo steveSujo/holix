@@ -6,26 +6,26 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use singular_core_verified::coords::{Coordinate, Modality};
-use singular_core_verified::lattice::{EdgeRole, NodeRefCore};
-use singular_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
-use singular_core_verified::tokens::TokenKind;
-use singular_rs::blackboard::{retrieve_context_filtered, BlackboardEntry};
-use singular_rs::hydrate::{hydrate_span_bounds, HydrateError, DEFAULT_MAX_HYDRATE_BYTES};
-use singular_rs::ingest::{ingest_markdown_or_code, ingest_yaml};
-use singular_rs::lattice_index::{ConceptLatticeIndex, ConceptNode};
-use singular_rs::persist::{
+use holix_core_verified::coords::{Coordinate, Modality};
+use holix_core_verified::lattice::{EdgeRole, NodeRefCore};
+use holix_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
+use holix_core_verified::tokens::TokenKind;
+use holix_rs::blackboard::{retrieve_context_filtered, BlackboardEntry};
+use holix_rs::hydrate::{hydrate_span_bounds, HydrateError, DEFAULT_MAX_HYDRATE_BYTES};
+use holix_rs::ingest::{ingest_markdown_or_code, ingest_yaml};
+use holix_rs::lattice_index::{ConceptLatticeIndex, ConceptNode};
+use holix_rs::persist::{
     content_hash_64, load_snapshot, load_snapshot_readonly, save_snapshot, IndexSnapshot,
     StreamingHash64,
 };
-use singular_rs::store::{AssetRecord, FoldedProjection, IndexStore};
+use holix_rs::store::{AssetRecord, FoldedProjection, IndexStore};
 
 use crate::registry::{
     global_registry_path, load_merged_mounts, local_mounts_path, normalize_mount_path,
 };
 use crate::uri::{
     format_concept_ref, format_projection_ref, normalize_rel_path, parse_uri, resolve_uri,
-    ResolvedTarget, SingularUri,
+    ResolvedTarget, HolixUri,
 };
 
 #[derive(Debug, Deserialize)]
@@ -85,7 +85,7 @@ pub(crate) fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Res
             let entry = entry?;
             let p = entry.path();
             if p.file_name().is_some_and(|n| {
-                n == ".singular" || n == "target" || n == ".lake" || n == ".git" || n == "SingularGenerated"
+                n == ".holix" || n == "target" || n == ".lake" || n == ".git" || n == "HolixGenerated"
             }) {
                 continue;
             }
@@ -140,7 +140,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             })
             .map_err(|e| format!("{e:?}"))?;
         let proj_id = next_proj_id;
-        let kind = if singular_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
+        let kind = if holix_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
             TokenKind::Semantic
         } else {
             TokenKind::OpaqueTransport
@@ -315,9 +315,9 @@ impl ServeCache {
 
 pub(crate) fn workspace_root_from_db(db_path: &Path) -> PathBuf {
     if db_path.file_name().and_then(|s| s.to_str()) == Some("index.db") {
-        if let Some(dot_singular) = db_path.parent() {
-            if dot_singular.file_name().and_then(|s| s.to_str()) == Some(".singular") {
-                if let Some(root) = dot_singular.parent() {
+        if let Some(dot_holix) = db_path.parent() {
+            if dot_holix.file_name().and_then(|s| s.to_str()) == Some(".holix") {
+                if let Some(root) = dot_holix.parent() {
                     if !root.as_os_str().is_empty() {
                         return root.to_path_buf();
                     }
@@ -577,7 +577,7 @@ fn hydrate_from_repo(
 struct TargetSelection {
     repo_arg: Option<String>,
     include_mounts: bool,
-    parsed_ref: Option<SingularUri>,
+    parsed_ref: Option<HolixUri>,
 }
 
 fn parse_target_selection(args: &Value) -> Result<TargetSelection, String> {
@@ -714,7 +714,7 @@ pub(crate) fn handle_federated_tool_call(
     args: &Value,
 ) -> Result<Value, String> {
     match name {
-        "singular_ingest" => {
+        "holix_ingest" => {
             let target = args
                 .get("path")
                 .and_then(Value::as_str)
@@ -732,7 +732,7 @@ pub(crate) fn handle_federated_tool_call(
                 "projections": fed.local.cache.snap.projections.len(),
             }))
         }
-        "singular_discover" => {
+        "holix_discover" => {
             let budget = args
                 .get("max_token_budget")
                 .and_then(Value::as_u64)
@@ -851,7 +851,7 @@ pub(crate) fn handle_federated_tool_call(
             }
             Ok(out)
         }
-        "singular_unfold" => {
+        "holix_unfold" => {
             let depth = args
                 .get("requested_depth")
                 .and_then(Value::as_u64)
@@ -956,7 +956,7 @@ pub(crate) fn handle_federated_tool_call(
             }
             Ok(out)
         }
-        "singular_hydrate" => {
+        "holix_hydrate" => {
             let sel = parse_target_selection(args)?;
             let discovery_mode = args
                 .get("discovery_mode")
@@ -1042,7 +1042,7 @@ pub(crate) fn handle_federated_tool_call(
                 let db_path = repo.db_path.clone();
                 if crate::sync::sync_single_asset(&mut repo.cache, &db_path, target_asset_id)? {
                     return Err(format!(
-                        "StaleProjectionReindexed: asset {target_asset_id} changed on disk and was re-indexed; re-run singular_discover"
+                        "StaleProjectionReindexed: asset {target_asset_id} changed on disk and was re-indexed; re-run holix_discover"
                     ));
                 }
             }
@@ -1054,7 +1054,7 @@ pub(crate) fn handle_federated_tool_call(
                 "text": String::from_utf8_lossy(&bytes),
             }))
         }
-        "singular_annotate" => {
+        "holix_annotate" => {
             let db_path = fed.local.db_path.clone();
             let cache = &mut fed.local.cache;
             let author = args
@@ -1138,7 +1138,7 @@ pub(crate) fn handle_federated_tool_call(
                 "edges_len": cache.snap.edges.len(),
             }))
         }
-        "singular_concepts" => {
+        "holix_concepts" => {
             let query = args.get("query").and_then(Value::as_str);
             let q_lower = query.map(str::to_ascii_lowercase);
             let concept_node_id = args
@@ -1343,11 +1343,11 @@ pub(crate) fn handle_federated_tool_call(
             }
             Ok(out)
         }
-        "singular_report" => {
+        "holix_report" => {
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "missing target singular:// URI".to_string())?
+                .ok_or_else(|| "missing target holix:// URI".to_string())?
                 .to_string();
             let body = args
                 .get("body")
@@ -1376,7 +1376,7 @@ pub(crate) fn handle_federated_tool_call(
             let dmz_alias = match args.get("repo").and_then(Value::as_str) {
                 Some("local") => {
                     return Err(
-                        "ReadOnlyMountBlocked: singular_report requires a mounted read-write DMZ repo, not 'local'"
+                        "ReadOnlyMountBlocked: holix_report requires a mounted read-write DMZ repo, not 'local'"
                             .to_string(),
                     );
                 }
@@ -1392,7 +1392,7 @@ pub(crate) fn handle_federated_tool_call(
                         [only] => (*only).to_string(),
                         [] => {
                             return Err(
-                                "no read-write DMZ mount configured; mount one with 'singular mount <alias> <path> --rw'"
+                                "no read-write DMZ mount configured; mount one with 'holix mount <alias> <path> --rw'"
                                     .to_string(),
                             );
                         }
@@ -1439,8 +1439,8 @@ fn tools_list_json() -> Value {
     json!({
         "tools": [
             {
-                "name": "singular_ingest",
-                "description": "Ingest a file or directory into .singular/index.db",
+                "name": "holix_ingest",
+                "description": "Ingest a file or directory into .holix/index.db",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1450,7 +1450,7 @@ fn tools_list_json() -> Value {
                 }
             },
             {
-                "name": "singular_discover",
+                "name": "holix_discover",
                 "description": "Context-lean discovery over Fold Layer 1 without raw hydration",
                 "inputSchema": {
                     "type": "object",
@@ -1460,13 +1460,13 @@ fn tools_list_json() -> Value {
                         "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
                         "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "include_mounts": { "type": "boolean", "description": "When true, search 'local' and all mounted repositories within max_token_budget" },
-                        "ref": { "type": "string", "description": "Optional singular:// URI reference to route and filter" }
+                        "ref": { "type": "string", "description": "Optional holix:// URI reference to route and filter" }
                     },
                     "required": []
                 }
             },
             {
-                "name": "singular_unfold",
+                "name": "holix_unfold",
                 "description": "Unfold deeper token layers within max_token_budget",
                 "inputSchema": {
                     "type": "object",
@@ -1477,19 +1477,19 @@ fn tools_list_json() -> Value {
                         "query": { "type": "string", "description": "Optional case-insensitive substring filter over asset URI and projection label" },
                         "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "include_mounts": { "type": "boolean", "description": "When true, unfold across 'local' and all mounted repositories within max_token_budget" },
-                        "ref": { "type": "string", "description": "Optional singular:// URI reference to route and unfold" }
+                        "ref": { "type": "string", "description": "Optional holix:// URI reference to route and unfold" }
                     },
                     "required": []
                 }
             },
             {
-                "name": "singular_hydrate",
+                "name": "holix_hydrate",
                 "description": "Lazily hydrate an exact source span from disk",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "proj_id": { "type": "integer", "minimum": 1, "description": "1-based projection ID to hydrate (optional when ref is provided)" },
-                        "ref": { "type": "string", "description": "Portable singular://<repo>/<rel-path>#<anchor> reference (self-heals on local edits)" },
+                        "ref": { "type": "string", "description": "Portable holix://<repo>/<rel-path>#<anchor> reference (self-heals on local edits)" },
                         "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "discovery_mode": { "type": "boolean", "description": "When true, fails closed with DiscoveryModeBlocked (default false)" },
                         "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum byte cap for disk read" }
@@ -1498,7 +1498,7 @@ fn tools_list_json() -> Value {
                 }
             },
             {
-                "name": "singular_annotate",
+                "name": "holix_annotate",
                 "description": "Append Blackboard notes or validated ConceptLattice edges",
                 "inputSchema": {
                     "type": "object",
@@ -1520,7 +1520,7 @@ fn tools_list_json() -> Value {
                 }
             },
             {
-                "name": "singular_concepts",
+                "name": "holix_concepts",
                 "description": "Inspect full ConceptNode gists, upward edges, evidence_proj_ids, and blackboard notes",
                 "inputSchema": {
                     "type": "object",
@@ -1530,19 +1530,19 @@ fn tools_list_json() -> Value {
                         "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
                         "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "include_mounts": { "type": "boolean", "description": "When true, inspect 'local' and all mounted repositories" },
-                        "ref": { "type": "string", "description": "Optional singular://<repo>/@concept/<label> or file URI filter" },
+                        "ref": { "type": "string", "description": "Optional holix://<repo>/@concept/<label> or file URI filter" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum concepts/notes to return (default 20)" }
                     },
                     "required": []
                 }
             },
             {
-                "name": "singular_report",
+                "name": "holix_report",
                 "description": "Write and auto-ingest a Markdown report with YAML frontmatter into a read-write DMZ mount",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "target": { "type": "string", "description": "Target singular:// URI being reported" },
+                        "target": { "type": "string", "description": "Target holix:// URI being reported" },
                         "body": { "type": "string", "description": "Markdown report body" },
                         "summary": { "type": "string", "description": "Alias for body when brief" },
                         "title": { "type": "string", "description": "Optional Markdown heading" },
@@ -1592,7 +1592,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                 json!({
                     "protocolVersion": "2026-07-28",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "singular", "version": env!("CARGO_PKG_VERSION") }
+                    "serverInfo": { "name": "holix", "version": env!("CARGO_PKG_VERSION") }
                 }),
             ),
             "tools/list" => ok_resp(id, tools_list_json()),

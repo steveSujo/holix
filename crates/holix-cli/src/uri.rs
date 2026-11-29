@@ -1,12 +1,12 @@
 use std::fmt;
 
-use singular_core_verified::coords::Coordinate;
-use singular_rs::persist::IndexSnapshot;
-use singular_rs::store::{FoldedProjection, IndexStore};
+use holix_core_verified::coords::Coordinate;
+use holix_rs::persist::IndexSnapshot;
+use holix_rs::store::{FoldedProjection, IndexStore};
 
 use crate::registry::validate_alias;
 
-/// Anchor fragment within a `singular://<repo>/<rel-path>#<anchor>` URI.
+/// Anchor fragment within a `holix://<repo>/<rel-path>#<anchor>` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Anchor {
     Symbol(String),
@@ -26,7 +26,7 @@ impl fmt::Display for Anchor {
     }
 }
 
-/// Target inside a repository addressed by a `singular://` URI.
+/// Target inside a repository addressed by a `holix://` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UriTarget {
     AssetPath {
@@ -38,31 +38,31 @@ pub enum UriTarget {
     },
 }
 
-/// Parsed portable `singular://` URI.
+/// Parsed portable `holix://` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SingularUri {
+pub struct HolixUri {
     pub repo: String,
     pub target: UriTarget,
 }
 
-impl fmt::Display for SingularUri {
+impl fmt::Display for HolixUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.target {
             UriTarget::AssetPath { rel_path, anchor } => {
-                write!(f, "singular://{}/{}", self.repo, rel_path)?;
+                write!(f, "holix://{}/{}", self.repo, rel_path)?;
                 if let Some(anchor) = anchor {
                     write!(f, "#{anchor}")?;
                 }
                 Ok(())
             }
             UriTarget::Concept { label } => {
-                write!(f, "singular://{}/@concept/{}", self.repo, label)
+                write!(f, "holix://{}/@concept/{}", self.repo, label)
             }
         }
     }
 }
 
-/// Outcome of resolving a `SingularUri` against an `IndexStore` and `IndexSnapshot`.
+/// Outcome of resolving a `HolixUri` against an `IndexStore` and `IndexSnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTarget {
     Projection {
@@ -151,11 +151,11 @@ fn parse_anchor(raw: &str) -> Result<Anchor, String> {
     Ok(Anchor::Symbol(raw.to_string()))
 }
 
-/// Parses `singular://<repo>/<rel-path>[#<anchor>]` or `singular://<repo>/@concept/<label>`.
-pub fn parse_uri(raw: &str) -> Result<SingularUri, String> {
+/// Parses `holix://<repo>/<rel-path>[#<anchor>]` or `holix://<repo>/@concept/<label>`.
+pub fn parse_uri(raw: &str) -> Result<HolixUri, String> {
     let rest = raw
-        .strip_prefix("singular://")
-        .ok_or_else(|| format!("URI must start with 'singular://': '{raw}'"))?;
+        .strip_prefix("holix://")
+        .ok_or_else(|| format!("URI must start with 'holix://': '{raw}'"))?;
     let (repo, path_and_frag) = rest
         .split_once('/')
         .ok_or_else(|| format!("URI missing repository path segment: '{raw}'"))?;
@@ -173,7 +173,7 @@ pub fn parse_uri(raw: &str) -> Result<SingularUri, String> {
         if anchor.is_some() {
             return Err(format!("concept URI must not include '#' anchor: '{raw}'"));
         }
-        return Ok(SingularUri {
+        return Ok(HolixUri {
             repo: repo.to_string(),
             target: UriTarget::Concept {
                 label: label.to_string(),
@@ -189,13 +189,13 @@ pub fn parse_uri(raw: &str) -> Result<SingularUri, String> {
         return Err(format!("URI missing relative asset path: '{raw}'"));
     }
 
-    Ok(SingularUri {
+    Ok(HolixUri {
         repo: repo.to_string(),
         target: UriTarget::AssetPath { rel_path, anchor },
     })
 }
 
-/// Formats a `singular://<repo>/<rel-path>#<anchor>` reference for a projection coordinate.
+/// Formats a `holix://<repo>/<rel-path>#<anchor>` reference for a projection coordinate.
 #[allow(dead_code)]
 pub fn format_projection_ref(repo: &str, asset_uri: &str, coord: Coordinate) -> String {
     let rel_path = normalize_rel_path(asset_uri);
@@ -217,7 +217,7 @@ pub fn format_projection_ref(repo: &str, asset_uri: &str, coord: Coordinate) -> 
         Coordinate::PdfRegion { page, .. } => Anchor::PdfPage { page },
         Coordinate::MediaTimestamp { start_ms, end_ms } => Anchor::Timestamp { start_ms, end_ms },
     };
-    SingularUri {
+    HolixUri {
         repo: repo.to_string(),
         target: UriTarget::AssetPath {
             rel_path,
@@ -227,10 +227,10 @@ pub fn format_projection_ref(repo: &str, asset_uri: &str, coord: Coordinate) -> 
     .to_string()
 }
 
-/// Formats a `singular://<repo>/@concept/<label>` reference.
+/// Formats a `holix://<repo>/@concept/<label>` reference.
 #[allow(dead_code)]
 pub fn format_concept_ref(repo: &str, label: &str) -> String {
-    SingularUri {
+    HolixUri {
         repo: repo.to_string(),
         target: UriTarget::Concept {
             label: label.to_string(),
@@ -300,10 +300,10 @@ fn find_label_match<'a>(
         })
 }
 
-/// Resolves a `SingularUri` against an `IndexStore` + `IndexSnapshot`, falling back on stale byte spans.
+/// Resolves a `HolixUri` against an `IndexStore` + `IndexSnapshot`, falling back on stale byte spans.
 #[allow(dead_code)]
 pub fn resolve_uri(
-    uri: &SingularUri,
+    uri: &HolixUri,
     store: &IndexStore,
     snap: &IndexSnapshot,
     fallback_label: Option<&str>,
@@ -495,11 +495,11 @@ pub fn resolve_uri(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use singular_core_verified::coords::{BoundingBox, Coordinate, Modality};
-    use singular_core_verified::tokens::TokenKind;
-    use singular_rs::lattice_index::ConceptNode;
-    use singular_rs::persist::IndexSnapshot;
-    use singular_rs::store::{AssetRecord, FoldedProjection, IndexStore};
+    use holix_core_verified::coords::{BoundingBox, Coordinate, Modality};
+    use holix_core_verified::tokens::TokenKind;
+    use holix_rs::lattice_index::ConceptNode;
+    use holix_rs::persist::IndexSnapshot;
+    use holix_rs::store::{AssetRecord, FoldedProjection, IndexStore};
 
     use super::*;
 
@@ -512,7 +512,7 @@ mod tests {
                     asset_id: 1,
                     modality: Modality::Text,
                     payload_len: 2000,
-                    uri: normalize_rel_path(r"crates\singular-pdf-rs\src\tiler.rs"),
+                    uri: normalize_rel_path(r"crates\holix-pdf-rs\src\tiler.rs"),
                     mtime_ms: 1000,
                 },
                 111,
@@ -615,12 +615,12 @@ mod tests {
     #[test]
     fn round_trips_file_byte_pdf_symbol_and_concept_uris() {
         let cases = [
-            "singular://crate-a/src/lib.rs#b:797-870",
-            "singular://crate-a/docs/spec.pdf#p:12",
-            "singular://crate-a/media/clip.mp4#t:1000-2500",
-            "singular://local/crates/singular-pdf-rs/src/tiler.rs#plan_page_tiles",
-            "singular://dmz/@concept/pdf-tiling",
-            "singular://crate-a/README.md",
+            "holix://crate-a/src/lib.rs#b:797-870",
+            "holix://crate-a/docs/spec.pdf#p:12",
+            "holix://crate-a/media/clip.mp4#t:1000-2500",
+            "holix://local/crates/holix-pdf-rs/src/tiler.rs#plan_page_tiles",
+            "holix://dmz/@concept/pdf-tiling",
+            "holix://crate-a/README.md",
         ];
         for raw in cases {
             let parsed = parse_uri(raw).unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
@@ -629,7 +629,7 @@ mod tests {
 
         let formatted = format_projection_ref(
             "crate-a",
-            r"crates\singular-pdf-rs\src\tiler.rs",
+            r"crates\holix-pdf-rs\src\tiler.rs",
             Coordinate::TextRange {
                 start_char: 797,
                 end_char: 870,
@@ -637,7 +637,7 @@ mod tests {
         );
         assert_eq!(
             formatted,
-            "singular://crate-a/crates/singular-pdf-rs/src/tiler.rs#b:797-870"
+            "holix://crate-a/crates/holix-pdf-rs/src/tiler.rs#b:797-870"
         );
         let formatted_ts = format_projection_ref(
             "crate-a",
@@ -649,24 +649,24 @@ mod tests {
         );
         assert_eq!(
             formatted_ts,
-            "singular://crate-a/media/clip.mp4#t:1000-2500"
+            "holix://crate-a/media/clip.mp4#t:1000-2500"
         );
         assert_eq!(
             format_concept_ref("dmz", "pdf-tiling"),
-            "singular://dmz/@concept/pdf-tiling"
+            "holix://dmz/@concept/pdf-tiling"
         );
     }
 
     #[test]
     fn rejects_invalid_uris() {
         assert!(parse_uri("http://crate-a/src/lib.rs").is_err());
-        assert!(parse_uri("singular://local/../secret.rs").is_err());
-        assert!(parse_uri("singular://crate-a/src/lib.rs#b:900-100").is_err());
-        assert!(parse_uri("singular://crate-a/src/lib.rs#t:900-100").is_err());
-        assert!(parse_uri("singular://crate-a/src/lib.rs#foo#bar").is_err());
-        assert!(parse_uri("singular://crate-a/src/lib.rs#").is_err());
-        assert!(parse_uri("singular://self/src/lib.rs").is_err());
-        assert!(parse_uri("singular://dmz/@concept/").is_err());
+        assert!(parse_uri("holix://local/../secret.rs").is_err());
+        assert!(parse_uri("holix://crate-a/src/lib.rs#b:900-100").is_err());
+        assert!(parse_uri("holix://crate-a/src/lib.rs#t:900-100").is_err());
+        assert!(parse_uri("holix://crate-a/src/lib.rs#foo#bar").is_err());
+        assert!(parse_uri("holix://crate-a/src/lib.rs#").is_err());
+        assert!(parse_uri("holix://self/src/lib.rs").is_err());
+        assert!(parse_uri("holix://dmz/@concept/").is_err());
     }
 
     #[test]
@@ -675,7 +675,7 @@ mod tests {
 
         // Windows backslash path normalizes and resolves symbol anchor.
         let win_uri =
-            parse_uri(r"singular://crate-a/.\crates\singular-pdf-rs\src\tiler.rs#plan_page_tiles")
+            parse_uri(r"holix://crate-a/.\crates\holix-pdf-rs\src\tiler.rs#plan_page_tiles")
                 .expect("parse windows path");
         assert_eq!(
             resolve_uri(&win_uri, &store, &snap, None).expect("resolve symbol"),
@@ -688,7 +688,7 @@ mod tests {
 
         // Exact byte span resolves without stale flag.
         let exact_uri =
-            parse_uri("singular://crate-a/crates/singular-pdf-rs/src/tiler.rs#b:812-890")
+            parse_uri("holix://crate-a/crates/holix-pdf-rs/src/tiler.rs#b:812-890")
                 .expect("parse exact byte");
         assert_eq!(
             resolve_uri(&exact_uri, &store, &snap, None).expect("resolve exact"),
@@ -701,7 +701,7 @@ mod tests {
 
         // Drifted byte span falls back to nearest projection / label and flags stale_anchor=true.
         let drifted_uri =
-            parse_uri("singular://crate-a/crates/singular-pdf-rs/src/tiler.rs#b:797-870")
+            parse_uri("holix://crate-a/crates/holix-pdf-rs/src/tiler.rs#b:797-870")
                 .expect("parse drifted byte");
         assert_eq!(
             resolve_uri(&drifted_uri, &store, &snap, Some("plan_page_tiles"))
@@ -714,7 +714,7 @@ mod tests {
         );
 
         // PDF page anchor + Concept URI resolution.
-        let pdf_uri = parse_uri("singular://crate-a/docs/spec.pdf#p:12").expect("parse pdf");
+        let pdf_uri = parse_uri("holix://crate-a/docs/spec.pdf#p:12").expect("parse pdf");
         assert_eq!(
             resolve_uri(&pdf_uri, &store, &snap, None).expect("resolve pdf"),
             ResolvedTarget::Projection {
@@ -725,7 +725,7 @@ mod tests {
         );
 
         let concept_uri =
-            parse_uri("singular://dmz/@concept/pdf-tiling").expect("parse concept");
+            parse_uri("holix://dmz/@concept/pdf-tiling").expect("parse concept");
         assert_eq!(
             resolve_uri(&concept_uri, &store, &snap, None).expect("resolve concept"),
             ResolvedTarget::Concept {
