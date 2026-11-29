@@ -134,9 +134,15 @@ impl IndexStore {
                 continue;
             };
             if let Some(ref needle) = q_lower {
-                let uri_match = asset.uri.to_lowercase().contains(needle);
-                let label_match = proj.label.to_lowercase().contains(needle);
-                if !uri_match && !label_match {
+                let uri_lower = asset.uri.to_lowercase();
+                let label_lower = proj.label.to_lowercase();
+                let exact = uri_lower.contains(needle) || label_lower.contains(needle);
+                let terms_match = !exact && {
+                    let mut terms = needle.split_whitespace().peekable();
+                    terms.peek().is_some()
+                        && terms.all(|t| uri_lower.contains(t) || label_lower.contains(t))
+                };
+                if !exact && !terms_match {
                     continue;
                 }
             }
