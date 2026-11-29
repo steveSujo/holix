@@ -514,3 +514,133 @@ stories:
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn dual_mode_object_store_push_discover_and_hydrate() {
+    use holix_rs::persist::{load_snapshot_readonly, save_snapshot, IndexSnapshot};
+    use holix_rs::store::AssetRecord;
+    use holix_rs::{
+        hydrate_projection_with_source, ingest_bytes, BlobSource, HydrateError,
+        DEFAULT_MAX_HYDRATE_BYTES,
+    };
+    use std::collections::{BTreeMap, HashMap};
+
+    struct ObjectStoreSource {
+        blobs: HashMap<String, Vec<u8>>,
+    }
+
+    impl BlobSource for ObjectStoreSource {
+        fn content_len(&self, asset: &AssetRecord) -> Result<u64, HydrateError> {
+            let key = asset.locator.as_deref().unwrap_or(&asset.uri);
+            self.blobs
+                .get(key)
+                .map(|b| b.len() as u64)
+                .ok_or_else(|| HydrateError::Io(format!("missing object {key}")))
+        }
+
+        fn read_range(
+            &self,
+            asset: &AssetRecord,
+            offset: u64,
+            len: u64,
+        ) -> Result<Vec<u8>, HydrateError> {
+            let key = asset.locator.as_deref().unwrap_or(&asset.uri);
+            let bytes = self
+                .blobs
+                .get(key)
+                .ok_or_else(|| HydrateError::Io(format!("missing object {key}")))?;
+            let start = usize::try_from(offset).map_err(|_| HydrateError::InvalidCoordinate)?;
+            let span = usize::try_from(len).map_err(|_| HydrateError::SpanExceedsMaxBytes)?;
+            Ok(bytes[start..start + span].to_vec())
+        }
+
+        fn read_all(&self, _asset: &AssetRecord) -> Result<Vec<u8>, HydrateError> {
+            panic!("read_all must not be called for immutable object-store assets");
+        }
+    }
+
+    let base = std::env::temp_dir().join("holix_m10_dual_mode_object_store_e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let db_path = base.join(".holix").join("index.db");
+
+    let logical_uri = "crm/cust-77/agreement.md".to_string();
+    let locator = "s3://holix-crm/sha256-9f86d081".to_string();
+    let payload = b"# Enterprise Agreement\nRenewal clause: 24 months SLA.\n";
+    let mut tags = BTreeMap::new();
+    tags.insert("customer_id".to_string(), "cust-77".to_string());
+    tags.insert("doc_type".to_string(), "agreement".to_string());
+
+    let mut snap = IndexSnapshot::default();
+    let aid = ingest_bytes(
+        &mut snap,
+        logical_uri.clone(),
+        Some(locator.clone()),
+        "md",
+        payload,
+        true,
+        tags.clone(),
+    )
+    .unwrap();
+    save_snapshot(&db_path, &snap).unwrap();
+
+    // Query via live MCP stdio server (`holix serve`); passive sync preserves immutable asset.
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_discover",
+            "arguments": { "query": "Renewal clause", "max_token_budget": 128 }
+        }
+    });
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req}").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let line = stdout.lines().next().unwrap();
+    let disc: Value = serde_json::from_str(line).unwrap();
+    let disc_payload: Value =
+        serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = disc_payload["projections"].as_array().unwrap();
+    assert_eq!(projs.len(), 1);
+    let proj_id = u32::try_from(projs[0]["proj_id"].as_u64().unwrap()).unwrap();
+    assert!(projs[0]["ref"]
+        .as_str()
+        .unwrap()
+        .starts_with("holix://local/crm/cust-77/agreement.md#b:"));
+
+    // Re-open snapshot read-only and hydrate from in-memory ObjectStoreSource via BlobSource.
+    let loaded = load_snapshot_readonly(&db_path).unwrap();
+    assert_eq!(loaded.assets[&aid].0.tags, tags);
+    let (store, _, _, _) = loaded.restore().unwrap();
+    let mut blobs = HashMap::new();
+    blobs.insert(locator, payload.to_vec());
+    let source = ObjectStoreSource { blobs };
+
+    let raw = hydrate_projection_with_source(
+        &store,
+        proj_id,
+        false,
+        DEFAULT_MAX_HYDRATE_BYTES,
+        Some(0xdead_beef),
+        &source,
+    )
+    .unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    assert!(text.contains("Renewal clause: 24 months SLA."));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

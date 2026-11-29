@@ -137,6 +137,9 @@ pub(crate) fn ingest_single_file_into_snapshot(
                 payload_len: bytes.len() as u64,
                 uri: uri.clone(),
                 mtime_ms,
+                locator: None,
+                immutable: false,
+                tags: std::collections::BTreeMap::new(),
             })
             .map_err(|e| format!("{e:?}"))?;
         let proj_id = next_proj_id;

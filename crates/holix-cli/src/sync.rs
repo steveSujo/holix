@@ -34,18 +34,31 @@ pub fn sync_dirty_assets(
     }
     cache.last_sync = Some(Instant::now());
 
-    let tracked: Vec<(u64, String, u64, u64, u64)> = cache
+    let tracked: Vec<(u64, String, u64, u64, u64, bool)> = cache
         .snap
         .assets
         .iter()
-        .map(|(&aid, (a, hash))| (aid, a.uri.clone(), a.mtime_ms, a.payload_len, *hash))
+        .map(|(&aid, (a, hash))| {
+            (
+                aid,
+                a.uri.clone(),
+                a.mtime_ms,
+                a.payload_len,
+                *hash,
+                a.immutable,
+            )
+        })
         .collect();
 
     let ws_root = workspace_root_from_db(db_path);
     let mut dirty = false;
     let mut tracked_uris: HashSet<String> = HashSet::with_capacity(tracked.len() * 2);
 
-    for (aid, uri, old_mtime, old_len, old_hash) in tracked {
+    for (aid, uri, old_mtime, old_len, old_hash, immutable) in tracked {
+        if immutable {
+            tracked_uris.insert(uri);
+            continue;
+        }
         let p_buf = if Path::new(&uri).is_relative() {
             ws_root.join(&uri)
         } else {
@@ -171,14 +184,17 @@ pub fn sync_single_asset(
     db_path: &Path,
     asset_id: u64,
 ) -> Result<bool, String> {
-    let Some((uri, old_mtime, old_len, old_hash)) = cache
+    let Some((uri, old_mtime, old_len, old_hash, immutable)) = cache
         .snap
         .assets
         .get(&asset_id)
-        .map(|(a, h)| (a.uri.clone(), a.mtime_ms, a.payload_len, *h))
+        .map(|(a, h)| (a.uri.clone(), a.mtime_ms, a.payload_len, *h, a.immutable))
     else {
         return Ok(false);
     };
+    if immutable {
+        return Ok(false);
+    }
 
     let ws_root = workspace_root_from_db(db_path);
     let p_buf = if Path::new(&uri).is_relative() {
@@ -364,6 +380,41 @@ mod tests {
         let changed = sync_dirty_assets(&mut cache, &db_path, Duration::ZERO).unwrap();
         assert!(!changed);
         assert_eq!(cache.snap.assets.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_skips_immutable_assets_without_filesystem_path() {
+        use std::collections::BTreeMap;
+        use holix_rs::ingest_bytes;
+
+        let base = std::env::temp_dir().join("holix_m10_sync_immutable_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join(".holix").join("index.db");
+
+        let mut cache = ServeCache::default();
+        ingest_bytes(
+            &mut cache.snap,
+            "s3-virtual/cust-1/contract.md".to_string(),
+            Some("s3://bucket/sha256-abc".to_string()),
+            "md",
+            b"# Contract\nTerms apply.",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        save_snapshot(&db_path, &cache.snap).unwrap();
+        cache.refresh_after_save(&db_path).unwrap();
+
+        let changed = sync_dirty_assets(&mut cache, &db_path, Duration::ZERO).unwrap();
+        assert!(!changed);
+        assert_eq!(cache.snap.assets.len(), 1);
+        assert_eq!(
+            cache.snap.assets.values().next().unwrap().0.locator.as_deref(),
+            Some("s3://bucket/sha256-abc")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
