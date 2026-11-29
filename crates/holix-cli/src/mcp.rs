@@ -743,6 +743,14 @@ pub(crate) fn handle_federated_tool_call(
                 .unwrap_or(512);
             let asset_id = args.get("asset_id").and_then(Value::as_u64);
             let query = args.get("query").and_then(Value::as_str);
+            let mut required_tags = std::collections::BTreeMap::new();
+            if let Some(obj) = args.get("tags").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(vs) = v.as_str() {
+                        required_tags.insert(k.clone(), vs.to_string());
+                    }
+                }
+            }
             let sel = parse_target_selection(args)?;
             fed.refresh_mounts()?;
             let (aliases, strict) = collect_target_aliases(fed, &sel)?;
@@ -807,7 +815,7 @@ pub(crate) fn handle_federated_tool_call(
 
                 let remaining = budget.saturating_sub(total_tokens);
                 if remaining > 0 {
-                    let bundle = retrieve_context_filtered(
+                    let bundle = holix_rs::blackboard::retrieve_context_with_tags(
                         &repo.cache.store,
                         RetrievalQueryCore {
                             filter: MetadataFilterCore {
@@ -821,6 +829,7 @@ pub(crate) fn handle_federated_tool_call(
                         },
                         64,
                         effective_query,
+                        &required_tags,
                     )
                     .ok_or_else(|| "budget packing failed".to_string())?;
                     total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
@@ -1463,7 +1472,8 @@ fn tools_list_json() -> Value {
                         "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
                         "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "include_mounts": { "type": "boolean", "description": "When true, search 'local' and all mounted repositories within max_token_budget" },
-                        "ref": { "type": "string", "description": "Optional holix:// URI reference to route and filter" }
+                        "ref": { "type": "string", "description": "Optional holix:// URI reference to route and filter" },
+                        "tags": { "type": "object", "description": "Optional key-value asset tag filter (e.g. {\"customer_id\": \"cust-77\"})" }
                     },
                     "required": []
                 }

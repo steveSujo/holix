@@ -28,10 +28,36 @@ pub fn retrieve_context_filtered(
     max_results: usize,
     text_query: Option<&str>,
 ) -> Option<RetrievalBundle> {
+    retrieve_context_with_tags(
+        store,
+        query,
+        max_results,
+        text_query,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// Runs metadata-filtered, text-query-filtered, and tag-filtered token-budgeted retrieval over `store`.
+pub fn retrieve_context_with_tags(
+    store: &IndexStore,
+    query: RetrievalQueryCore,
+    max_results: usize,
+    text_query: Option<&str>,
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Option<RetrievalBundle> {
     if max_results == 0 {
         return None;
     }
-    let pairs = store.candidates_matching(query.requested_depth as usize, text_query);
+    let mut pairs = store.candidates_matching(query.requested_depth as usize, text_query);
+    if !required_tags.is_empty() {
+        pairs.retain(|(_, cand)| {
+            store.asset(cand.asset_id).is_some_and(|asset| {
+                required_tags
+                    .iter()
+                    .all(|(k, v)| asset.tags.get(k) == Some(v))
+            })
+        });
+    }
     let cands: Vec<_> = pairs.iter().map(|(_, c)| *c).collect();
     let mut out_indices = vec![0usize; max_results];
     let summary = pack_within_budget(&cands, query, &mut out_indices)?;
