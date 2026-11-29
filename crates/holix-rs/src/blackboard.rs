@@ -99,7 +99,7 @@ pub fn retrieve_context_hybrid(
         .ok()
         .and_then(|qvec| {
             router
-                .search_kinds(&qvec, max_results.saturating_mul(2), &[crate::semantic::SemanticKind::Fold])
+                .search_kinds(&qvec, max_results.saturating_mul(4), &[crate::semantic::SemanticKind::Fold])
                 .ok()
         })
         .map(|hits| {
@@ -109,7 +109,16 @@ pub fn retrieve_context_hybrid(
         })
         .unwrap_or_default();
 
-    let fused_ids = crate::semantic::reciprocal_rank_fusion(&lexical_ids, &vec_hits, 60.0);
+    let fused_ids = if lexical_ids.is_empty() {
+        crate::semantic::reciprocal_rank_fusion(&lexical_ids, &vec_hits, 60.0)
+    } else {
+        let lex_set: std::collections::HashSet<u32> = lexical_ids.iter().copied().collect();
+        let scoped_vec: Vec<(u32, f32)> = vec_hits
+            .into_iter()
+            .filter(|(pid, _)| lex_set.contains(pid))
+            .collect();
+        crate::semantic::reciprocal_rank_fusion(&lexical_ids, &scoped_vec, 60.0)
+    };
     let mut by_id: std::collections::HashMap<u32, _> =
         store
             .candidates_matching(query.requested_depth as usize, None)
@@ -119,6 +128,9 @@ pub fn retrieve_context_hybrid(
     let mut pairs = Vec::new();
     for pid in fused_ids {
         if let Some(cand) = by_id.remove(&pid) {
+            if cand.token_count == 0 || cand.token_count > query.max_token_budget {
+                continue;
+            }
             if !required_tags.is_empty() {
                 let tag_ok = store.asset(cand.asset_id).is_some_and(|asset| {
                     required_tags

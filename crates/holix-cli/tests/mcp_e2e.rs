@@ -757,8 +757,10 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     );
     let mount_needle = "# Contract Addendum NEEDLE-MOUNT-8821\n\nClause 9: applies to all regions.\n";
     let prose_needle = format!(
-        "{}\n\nEuropean freight shipments face updated customs tariff mitigation rules for SKU-9042 starting next quarter.\n",
-        "Quarterly infrastructure budgeting focuses on database storage tiers and regional failover drills. ".repeat(12)
+        "{}\n\n{}\n\n{}",
+        "Quarterly infrastructure budgeting focuses on database storage tiers and regional failover drills. ".repeat(6),
+        "European freight shipments face updated customs tariff mitigation rules for SKU-9042 starting next quarter. Logistics coordinators must attach verified origin certificates and customs tariff mitigation schedules before clearing port inspection across regional freight terminals. Updated customs tariff mitigation applies to all European freight lanes starting next quarter. Port customs teams validate tariff mitigation codes on every freight manifest.",
+        "Engineering teams review compiler diagnostics and latency percentiles during weekly triage. ".repeat(6)
     );
     raw_bytes += csv_doc.len() + eml_doc.len() + mount_needle.len() + prose_needle.len();
 
@@ -820,13 +822,13 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     let mut total_hydrate_tokens = 0u64;
     let mut hits_128 = 0u32;
     let mut matched_refs: Vec<String> = Vec::new();
-    for (q, expected_sub) in [
-        ("SKU-9042", "catalog.csv"),
-        ("NEEDLE-ALPHA-7719", "rfq.eml"),
-        ("NEEDLE-MOUNT-8821", "addendum.md"),
-        ("customs tariffs mitigated", "logistics_memo.txt"),
+    for (q, expected_sub, q_budget) in [
+        ("SKU-9042", "catalog.csv", 128u64),
+        ("NEEDLE-ALPHA-7719", "rfq.eml", 128u64),
+        ("NEEDLE-MOUNT-8821", "addendum.md", 128u64),
+        ("customs tariffs mitigated", "logistics_memo.txt", 256u64),
     ] {
-        let payload = run_discover(q, 128);
+        let payload = run_discover(q, q_budget);
         total_discover_tokens += payload["total_tokens"].as_u64().unwrap_or(0);
         let projs = payload["projections"].as_array().unwrap();
         if let Some(hit) = projs

@@ -299,6 +299,8 @@ pub(crate) struct ServeCache {
     pub(crate) snap: IndexSnapshot,
     pub(crate) store: IndexStore,
     pub(crate) lattice: ConceptLatticeIndex,
+    pub(crate) router: Option<holix_rs::semantic::OrionRouter>,
+    router_stamp: Option<DbStamp>,
 }
 
 fn db_stamp(db_path: &Path) -> DbStamp {
@@ -330,6 +332,26 @@ impl ServeCache {
         self.stamp = Some(db_stamp(db_path));
         self.loaded = true;
         Ok(())
+    }
+
+    pub(crate) fn refresh_router(&mut self, db_path: &Path) {
+        let vdb_path = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("router.vdb");
+        if !vdb_path.exists() {
+            self.router = None;
+            self.router_stamp = None;
+            return;
+        }
+        let delta_path = PathBuf::from(format!("{}.delta", vdb_path.display()));
+        let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let current = (mtime(&vdb_path), mtime(&delta_path));
+        if self.router.is_some() && self.router_stamp.as_ref() == Some(&current) {
+            return;
+        }
+        self.router = holix_rs::semantic::OrionRouter::open(&vdb_path).ok();
+        self.router_stamp = self.router.as_ref().map(|_| current);
     }
 }
 
@@ -797,7 +819,7 @@ pub(crate) fn handle_federated_tool_call(
             let mut skipped_mounts = Vec::new();
             let mut total_tokens: u32 = 0;
             let expand_hops = args.get("expand_hops").and_then(Value::as_u64).unwrap_or(0);
-
+            let mut active_aliases = Vec::with_capacity(aliases.len());
             for alias in aliases {
                 let repo = repo_mut(fed, &alias)?;
                 if let Err(err) = repo.ensure_loaded() {
@@ -815,6 +837,25 @@ pub(crate) fn handle_federated_tool_call(
                         Duration::from_millis(500),
                     )?;
                 }
+                active_aliases.push(alias);
+            }
+
+            let any_lexical_hit = query
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|q_str| {
+                    active_aliases.iter().any(|alias| {
+                        let r = if alias == "local" {
+                            Some(&fed.local)
+                        } else {
+                            fed.mounts.get(alias)
+                        };
+                        r.is_some_and(|repo| !repo.cache.store.candidates_matching(1, Some(q_str)).is_empty())
+                    })
+                });
+
+            for alias in active_aliases {
+                let repo = repo_mut(fed, &alias)?;
 
                 let mut effective_asset_id = asset_id;
                 let mut concept_query: Option<String> = None;
@@ -861,19 +902,17 @@ pub(crate) fn handle_federated_tool_call(
                         max_token_budget: remaining,
                         discovery_mode: true,
                     };
-                    let vdb_path = repo
-                        .db_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join("router.vdb");
+                    let db_path = repo.db_path.clone();
                     let bundle = if let Some(q_str) =
                         effective_query.map(str::trim).filter(|s| !s.is_empty())
                     {
-                        if vdb_path.exists() {
-                            if let Ok(router) = holix_rs::semantic::OrionRouter::open(&vdb_path) {
+                        let local_lexical = !repo.cache.store.candidates_matching(1, Some(q_str)).is_empty();
+                        if !any_lexical_hit || local_lexical {
+                            repo.cache.refresh_router(&db_path);
+                            if let Some(router) = repo.cache.router.as_ref() {
                                 holix_rs::blackboard::retrieve_context_hybrid(
                                     &repo.cache.store,
-                                    &router,
+                                    router,
                                     &holix_rs::semantic::FeatureHashEmbedder,
                                     query_core,
                                     64,

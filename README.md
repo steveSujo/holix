@@ -5,7 +5,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Verified: Lean 4 + Kani](https://img.shields.io/badge/verified-Lean%204%20%2B%20Kani-success.svg)](formal/)
 
-`holix` (Holographic + Index) is a local-first context-folding engine and semantic memory MCP server in Rust for code, prose, tables, email, and PDFs, backed by SQLite FTS5, Orion HNSW, and Lean 4/Kani proofs. Raw source files stay on disk or in object storage behind an event horizon so that agents only see bounded projections until they explicitly hydrate a byte span.
+`holix` (Holographic + Index) is a local-first context-folding engine and semantic memory MCP server in Rust for code, prose, tables, email, and PDFs, backed by SQLite FTS5, Orion HNSW, and Lean 4/Kani proofs. Unlike standard RAG pipelines that copy files and stuff raw chunks into your prompt, `holix` folds assets into a local SQLite + Orion index and only hydrates exact byte spans on demand.
 
 ## Core Problem
 
@@ -20,6 +20,17 @@ The workspace splits formal invariants, runtime indexing, and transport into thr
 | Layer 1 | `holix-core-verified` | Pure `#![no_std]` math for coordinate bounds, token packing, concept DAG acyclicity (`src_rank < dst_rank`), and hydration gates | Charon/Aeneas extraction into Lean 4 (`HolixSpec`, `HolixProofs`, `--wfail`, 0 `sorry`) |
 | Layer 2 | `holix-rs`, `holix-pdf-rs` | SQLite WAL + `FTS5` index persistence, `BlobSource` lazy hydration, push `ingest_bytes`, Tree-sitter AST, YAML, CSV/XLSX, EML slicers, and PDF tile rasterizer | Unit tests and Kani bounded model checking (`default-unwind = 1`) |
 | Layer 3 | `holix-cli` | CLI binary (`holix`) and MCP `2026-07-28` JSON-RPC stdio server (`holix serve`) | Integration and piped stdio E2E tests |
+
+## Complexity
+
+Where `B` is raw corpus bytes, `N` is indexed entries (folds, edges, blackboard, annotations), `D` is embedding dimension (`64` default `FeatureHashEmbedder`, or `384` at `1 byte/dim` SQ8), and `S` is hydrated span bytes (`<= 4 MiB`):
+
+| Operation | Time | Space / Disk |
+| :--- | :--- | :--- |
+| **`holix ingest` (full)** | `O(B + N * D * log N)` | Disk `O(N * D)`, zero raw file copies |
+| **`holix ingest` (incremental)** | `O(B_dirty + n_dirty * D * log N)` | Appends to `.vdb.delta` without rewriting `.vdb` |
+| **`holix_discover`** | `O(ef * D * log N + K log K)` | RAM `O(K + ef)` per query |
+| **`holix_hydrate`** | `O(S)` bounded | RAM `O(S) <= 4 MiB` (Layer 1 fail-closed gate) |
 
 ## Storage Decoupling (`BlobSource` and `ingest_bytes`)
 
@@ -143,16 +154,16 @@ Example output:
 
 ## Needle-in-a-Haystack Benchmark
 
-The benchmark measures end-to-end discovery, exact span hydration, and drifted-anchor self-healing across a `168,287`-token corpus built from `40` noisy local Markdown decoys alongside planted needles in local `.csv`, local `.eml` (with a base64 PDF attachment), and a mounted `.md` repository (`docs`). Each query enforces `max_token_budget = 128` with `include_mounts = true`, then hydrates the matched `holix://` span and verifies recovery after prepending `20` lines to the mounted file.
+The in-repo benchmark measures end-to-end discovery, exact span hydration, semantic prose retrieval, and drifted-anchor self-healing across a `168,688`-token corpus built from `40` noisy local Markdown decoys alongside planted needles in local `.csv`, local `.eml` (with a base64 PDF attachment), local `.txt` (unstructured prose queried with `"customs tariffs mitigated"` via `OrionRouter`), and a mounted `.md` repository (`docs`).
 
 | Metric | Measured Value (`--release`) |
 | :--- | :--- |
-| Raw corpus tokens | `168,287` |
-| `holix_discover` tokens (3 queries) | `124` |
-| `holix_hydrate` tokens (3 spans) | `37` |
-| Total `holix` tokens (`discover + hydrate`) | `161` (`99.90%` reduction) |
-| `Recall@128` (local + mounted) | `3 / 3` (`100%`) |
-| Total latency (6 stdio MCP `holix serve` round-trips) | `884 ms` |
+| Raw corpus tokens | `168,688` |
+| `holix_discover` tokens (4 queries) | `463` |
+| `holix_hydrate` tokens (4 spans) | `150` |
+| Total `holix` tokens (`discover + hydrate`) | `613` (`99.64%` reduction) |
+| `Recall@budget` (local + semantic prose + mounted) | `4 / 4` (`100%`) |
+| Total latency (`holix serve` round-trips) | `1,420 ms` |
 | Drifted-anchor self-heal | Pass (`holix://docs/addendum.md#b:0-10`) |
 
 Reproduce the live release benchmark locally:
@@ -160,6 +171,22 @@ Reproduce the live release benchmark locally:
 ```bash
 cargo test --release -p holix-cli --test mcp_e2e niah_benchmark_measures_recall_at_budget_and_self_heal -- --nocapture
 ```
+
+## External Benchmarks ([`holix-bench`](https://github.com/steveSujo/holix-bench))
+
+External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix 1.3.0` (`--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, and `AmazonScience/document-haystack` PDFs ([`results/v1.3.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md)):
+
+| Suite | Raw Input | Holix Tokens | Reduction | Recall | MCP Latency |
+| :--- | :--- | ---: | ---: | :---: | ---: |
+| [`mixed_workspace`](https://github.com/steveSujo/holix-bench/blob/main/suites/mixed_workspace/run.py) | `161,574` tokens (`.md`/`.csv`/`.eml` + mount) | `101` | `99.94%` | `3/3` | `534.2 ms` |
+| [`text_niah` (`32k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `32,902` tokens | `23` | `99.93%` | `1/1` | `89.7 ms` |
+| [`text_niah` (`65k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `65,674` tokens | `26` | `99.96%` | `1/1` | `88.9 ms` |
+| [`text_niah` (`131k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `131,212` tokens | `23` | `99.98%` | `1/1` | `110.1 ms` |
+| [`text_niah` (`prose_paraphrase`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `32,821` tokens (paraphrase in haystack) | `86` | `99.74%` | `1/1` | `124.4 ms` |
+| [`pdf_haystack` (`synthetic`)](https://github.com/steveSujo/holix-bench/blob/main/suites/pdf_haystack/run.py) | `0.47 MB` (`23` PDFs, `690` pages) | `816` | — | `3/3` | `152.7 ms` |
+| [`pdf_haystack` (`document-haystack`)](https://github.com/steveSujo/holix-bench/blob/main/suites/pdf_haystack/run.py) | `54.14 MB` (`6` PDFs, `> 4 MiB` each) | `96` (`discover`) | — | `6/6` | `124.3 ms` |
+
+In `document-haystack`, every PDF exceeds Layer 1's `4 MiB` `SpanExceedsMaxBytes` cap because `holix` currently indexes whole-PDF `BinarySpan` projections rather than per-page `#p:N` spans (`v1.4.0`), so `6/6` hydrations fail closed as expected.
 
 ## Verification
 
