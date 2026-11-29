@@ -174,7 +174,7 @@ cargo test --release -p holix-cli --test mcp_e2e niah_benchmark_measures_recall_
 
 ## External Benchmarks ([`holix-bench`](https://github.com/steveSujo/holix-bench))
 
-External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix 1.3.0` (`--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, and `AmazonScience/document-haystack` PDFs ([`results/v1.3.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md)):
+External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix` (`--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, and `AmazonScience/document-haystack` PDFs ([`results/v1.3.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md), [`results/v1.4.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.4.0.md)):
 
 | Suite | Raw Input | Holix Tokens | Reduction | Recall | MCP Latency |
 | :--- | :--- | ---: | ---: | :---: | ---: |
@@ -184,9 +184,9 @@ External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-
 | [`text_niah` (`131k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `131,212` tokens | `23` | `99.98%` | `1/1` | `110.1 ms` |
 | [`text_niah` (`prose_paraphrase`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `32,821` tokens (paraphrase in haystack) | `86` | `99.74%` | `1/1` | `124.4 ms` |
 | [`pdf_haystack` (`synthetic`)](https://github.com/steveSujo/holix-bench/blob/main/suites/pdf_haystack/run.py) | `0.47 MB` (`23` PDFs, `690` pages) | `816` | — | `3/3` | `152.7 ms` |
-| [`pdf_haystack` (`document-haystack`)](https://github.com/steveSujo/holix-bench/blob/main/suites/pdf_haystack/run.py) | `54.14 MB` (`6` PDFs, `> 4 MiB` each) | `96` (`discover`) | — | `6/6` | `124.3 ms` |
+| [`pdf_haystack` (`document-haystack`, `v1.4.0`)](https://github.com/steveSujo/holix-bench/blob/main/suites/pdf_haystack/run.py) | `54.14 MB` (`6` PDFs, `> 4 MiB` each) | `2,121` (`1,509` discover + `6/6` `#p:N` hydrate) | — | `6/6` | `3,673.2 ms` (total 6 queries + 6 hydrations) |
 
-In `document-haystack`, every PDF exceeds Layer 1's `4 MiB` `SpanExceedsMaxBytes` cap because `holix` currently indexes whole-PDF `BinarySpan` projections rather than per-page `#p:N` spans (`v1.4.0`), so `6/6` hydrations fail closed as expected.
+In `v1.4.0`, `holix` decodes PDFs page-by-page via `lopdf` (`feature = "pdf"`), folds extracted text through `prose.rs`, and hydrates `#p:N` pages through Layer 1's `allow_raw_hydration` gate (`6/6` hydrated, `0` `SpanExceedsMaxBytes` errors).
 
 ## Verification
 

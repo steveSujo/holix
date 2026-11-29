@@ -1,9 +1,6 @@
 use holix_core_verified::codec::{apply_residual_patch, ResidualOp};
 use holix_core_verified::coords::{Coordinate, Modality};
 use holix_core_verified::tokens::TokenKind;
-use holix_pdf_rs::parser::{PageRasterizer, PdfAccessError};
-use holix_pdf_rs::ocr_pipeline::{MirageOcrBackend, NeedleBackend};
-use holix_pdf_rs::HolixPdfEngine;
 
 use crate::store::{AssetRecord, FoldedProjection, IndexStore, StoreError};
 
@@ -11,19 +8,13 @@ use crate::store::{AssetRecord, FoldedProjection, IndexStore, StoreError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestError {
     Store(StoreError),
-    Pdf(PdfAccessError),
+    PdfInvalid(&'static str),
     EmptyPayload,
 }
 
 impl From<StoreError> for IngestError {
     fn from(err: StoreError) -> Self {
         Self::Store(err)
-    }
-}
-
-impl From<PdfAccessError> for IngestError {
-    fn from(err: PdfAccessError) -> Self {
-        Self::Pdf(err)
     }
 }
 
@@ -130,25 +121,75 @@ pub fn ingest_markdown_or_code(
     Ok(ids)
 }
 
-/// Ingests a PDF payload through `HolixPdfEngine` into `store`, preserving Layer 1 fail-closed bounds.
-#[allow(clippy::too_many_arguments)]
-pub fn ingest_pdf<R, O, N>(
+#[cfg(feature = "pdf")]
+const MIN_PDF_PAGE_TEXT_CHARS: usize = 32;
+
+/// Extracts per-page UTF-8 text from an in-memory PDF using `lopdf`, returning `None` per page on decode errors.
+#[cfg(feature = "pdf")]
+pub fn extract_pdf_pages_text(bytes: &[u8]) -> Result<Vec<(u32, Option<String>)>, IngestError> {
+    if bytes.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+    if !holix_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
+        return Err(IngestError::PdfInvalid("missing %PDF- header"));
+    }
+    let doc = lopdf::Document::load_mem(bytes)
+        .map_err(|_| IngestError::PdfInvalid("invalid PDF structure"))?;
+    if doc.is_encrypted() {
+        return Err(IngestError::PdfInvalid("encrypted PDF rejected fail-closed"));
+    }
+    let mut pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    pages.sort_unstable();
+    if pages.is_empty() {
+        return Err(IngestError::PdfInvalid("PDF contains zero pages"));
+    }
+    let mut out = Vec::with_capacity(pages.len());
+    for page_num in pages {
+        match doc.extract_text(&[page_num]) {
+            Ok(text) => out.push((page_num, Some(text))),
+            Err(_) => out.push((page_num, None)),
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts UTF-8 text for a single 1-based PDF page from disk for `#p:N` hydration.
+#[cfg(feature = "pdf")]
+pub fn extract_pdf_page_text(path: &std::path::Path, page: u32) -> Result<Vec<u8>, IngestError> {
+    if page == 0 {
+        return Err(IngestError::PdfInvalid("PDF page numbers are 1-based"));
+    }
+    let doc = lopdf::Document::load(path)
+        .map_err(|_| IngestError::PdfInvalid("failed to load PDF from disk"))?;
+    if doc.is_encrypted() {
+        return Err(IngestError::PdfInvalid("encrypted PDF rejected fail-closed"));
+    }
+    if !doc.get_pages().contains_key(&page) {
+        return Err(IngestError::PdfInvalid("requested PDF page does not exist"));
+    }
+    let text = doc
+        .extract_text(&[page])
+        .map_err(|_| IngestError::PdfInvalid("failed to decode PDF page text"))?;
+    Ok(text.into_bytes())
+}
+
+/// Ingests a PDF payload into `store` with a `Depth 0` outline and `prose.rs` per-page semantic folds.
+///
+/// Pages that fail text extraction or yield fewer than 32 non-whitespace characters emit
+/// `TokenKind::OpaqueTransport` fail-closed markers without OCR dependencies.
+#[cfg(feature = "pdf")]
+pub fn ingest_pdf_text_pages(
     store: &mut IndexStore,
-    engine: &HolixPdfEngine<R, O, N>,
     asset_id: u64,
     uri: String,
     extractor_id: u32,
     bytes: &[u8],
-    has_encrypt_dict: bool,
-    xref_span: Option<(u64, u64)>,
     next_proj_id: &mut u32,
-) -> Result<Vec<u32>, IngestError>
-where
-    R: PageRasterizer,
-    O: MirageOcrBackend,
-    N: NeedleBackend,
-{
-    let regions = engine.process_document(bytes, has_encrypt_dict, xref_span)?;
+) -> Result<Vec<u32>, IngestError> {
+    use holix_core_verified::coords::BoundingBox;
+    use std::collections::BTreeSet;
+
+    let pages = extract_pdf_pages_text(bytes)?;
     store.register_asset(AssetRecord {
         asset_id,
         modality: Modality::Pdf,
@@ -160,27 +201,188 @@ where
         tags: std::collections::BTreeMap::new(),
     })?;
 
-    let mut ids = Vec::with_capacity(regions.len());
-    for region in regions {
-        let proj_id = *next_proj_id;
-        *next_proj_id = next_proj_id.saturating_add(1);
-        let layer_tokens: Vec<u32> = if region.windows.is_empty() {
-            vec![1]
-        } else {
-            region.windows.iter().map(|w| w.used_tokens).collect()
-        };
-        store.insert_projection(FoldedProjection {
-            id: proj_id,
-            asset_id,
-            modality: Modality::Pdf,
-            extractor_id,
-            coord: region.coord,
-            layer_tokens,
-            kinds: vec![region.token_kind],
-            label: make_projection_label(&format!("pdf:{:?}", region.coord)),
-        })?;
-        ids.push(proj_id);
+    let mut headings: Vec<String> = Vec::new();
+    let mut doc_entities: Vec<String> = Vec::new();
+    let mut seen_ent = BTreeSet::new();
+    let mut opaque_pages = 0usize;
+
+    for (_page_num, page_res) in &pages {
+        match page_res {
+            Some(text) => {
+                let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
+                if non_ws < MIN_PDF_PAGE_TEXT_CHARS {
+                    opaque_pages += 1;
+                    continue;
+                }
+                if headings.len() < 6 {
+                    if let Some(first_line) = text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| l.len() >= 4 && l.len() <= 100)
+                    {
+                        headings.push(first_line.to_string());
+                    }
+                }
+                for ent in crate::prose::extract_pinned_entities(text) {
+                    if seen_ent.insert(ent.clone()) && doc_entities.len() < 8 {
+                        doc_entities.push(ent);
+                    }
+                }
+            }
+            None => {
+                opaque_pages += 1;
+            }
+        }
     }
+
+    let full_bbox = BoundingBox {
+        x: 0,
+        y: 0,
+        width: 1000,
+        height: 1000,
+    };
+    let mut ids = Vec::with_capacity(pages.len() + 1);
+
+    let outline_raw = if doc_entities.is_empty() && headings.is_empty() {
+        format!("pdf:outline ({} pages, {} opaque)", pages.len(), opaque_pages)
+    } else {
+        format!(
+            "pdf:outline ({} pages, {} opaque) | {} | {}",
+            pages.len(),
+            opaque_pages,
+            headings.join(" ; "),
+            doc_entities.join(" ")
+        )
+    };
+    let outline_label = make_projection_label(&outline_raw);
+    let outline_id = *next_proj_id;
+    *next_proj_id = next_proj_id.saturating_add(1);
+    store.insert_projection(FoldedProjection {
+        id: outline_id,
+        asset_id,
+        modality: Modality::Pdf,
+        extractor_id,
+        coord: Coordinate::PdfRegion {
+            page: pages[0].0,
+            bbox: full_bbox,
+        },
+        layer_tokens: vec![estimate_text_tokens(outline_label.len())],
+        kinds: vec![TokenKind::Semantic],
+        label: outline_label,
+    })?;
+    ids.push(outline_id);
+
+    for (page_num, page_res) in pages {
+        let Some(page_text) = page_res else {
+            let pid = *next_proj_id;
+            *next_proj_id = next_proj_id.saturating_add(1);
+            store.insert_projection(FoldedProjection {
+                id: pid,
+                asset_id,
+                modality: Modality::Pdf,
+                extractor_id,
+                coord: Coordinate::PdfRegion {
+                    page: page_num,
+                    bbox: full_bbox,
+                },
+                layer_tokens: vec![1],
+                kinds: vec![TokenKind::OpaqueTransport],
+                label: format!("pdf:p{page_num} [decode_error/opaque]"),
+            })?;
+            ids.push(pid);
+            continue;
+        };
+
+        let non_ws = page_text.chars().filter(|c| !c.is_whitespace()).count();
+        if non_ws < MIN_PDF_PAGE_TEXT_CHARS {
+            let pid = *next_proj_id;
+            *next_proj_id = next_proj_id.saturating_add(1);
+            store.insert_projection(FoldedProjection {
+                id: pid,
+                asset_id,
+                modality: Modality::Pdf,
+                extractor_id,
+                coord: Coordinate::PdfRegion {
+                    page: page_num,
+                    bbox: full_bbox,
+                },
+                layer_tokens: vec![1],
+                kinds: vec![TokenKind::OpaqueTransport],
+                label: format!("pdf:p{page_num} [scanned/opaque]"),
+            })?;
+            ids.push(pid);
+            continue;
+        }
+
+        let folds = crate::prose::slice_prose_with_texttiling(
+            &page_text,
+            crate::prose::DEFAULT_MIN_FOLD_BYTES,
+            crate::prose::DEFAULT_MAX_FOLD_BYTES,
+        );
+        if folds.is_empty() {
+            let pid = *next_proj_id;
+            *next_proj_id = next_proj_id.saturating_add(1);
+            let entities = crate::prose::extract_pinned_entities(&page_text);
+            let label = if entities.is_empty() {
+                make_projection_label(&format!("pdf:p{page_num} {page_text}"))
+            } else {
+                make_projection_label(&format!(
+                    "pdf:p{page_num} {} | {page_text}",
+                    entities.join(" ")
+                ))
+            };
+            store.insert_projection(FoldedProjection {
+                id: pid,
+                asset_id,
+                modality: Modality::Pdf,
+                extractor_id,
+                coord: Coordinate::PdfRegion {
+                    page: page_num,
+                    bbox: full_bbox,
+                },
+                layer_tokens: vec![estimate_text_tokens(page_text.len())],
+                kinds: vec![TokenKind::Semantic],
+                label,
+            })?;
+            ids.push(pid);
+            continue;
+        }
+
+        let fold_count = folds.len();
+        for (idx, fold) in folds.into_iter().enumerate() {
+            let band_h = (1000u32 / (fold_count as u32).max(1)).max(1);
+            let y = ((idx as u32) * band_h).min(999);
+            let h = if idx + 1 == fold_count {
+                1000u32.saturating_sub(y).max(1)
+            } else {
+                band_h.min(1000u32.saturating_sub(y)).max(1)
+            };
+            let pid = *next_proj_id;
+            *next_proj_id = next_proj_id.saturating_add(1);
+            let tok = estimate_text_tokens(fold.end_byte.saturating_sub(fold.start_byte));
+            let label = make_projection_label(&format!("pdf:p{page_num} {}", fold.label));
+            store.insert_projection(FoldedProjection {
+                id: pid,
+                asset_id,
+                modality: Modality::Pdf,
+                extractor_id,
+                coord: Coordinate::PdfRegion {
+                    page: page_num,
+                    bbox: BoundingBox {
+                        x: 0,
+                        y,
+                        width: 1000,
+                        height: h,
+                    },
+                },
+                layer_tokens: vec![tok],
+                kinds: vec![TokenKind::Semantic],
+                label,
+            })?;
+            ids.push(pid);
+        }
+    }
+
     Ok(ids)
 }
 
@@ -1093,73 +1295,13 @@ fn ingest_eml(
 
 #[cfg(test)]
 mod tests {
-    use super::{ingest_markdown_or_code, ingest_pdf, patch_perceptual_buffer};
+    use super::{ingest_markdown_or_code, patch_perceptual_buffer};
     use crate::store::IndexStore;
     use holix_core_verified::codec::ResidualOp;
     use holix_core_verified::coords::Modality;
-    use holix_core_verified::pdf::needle_budget::WindowSlice;
-    use holix_core_verified::pdf::oracle_gate::OracleGateConfig;
-    use holix_core_verified::pdf::tile_geom::{MirageBBox, PageDims, TileRect};
-    use holix_core_verified::tokens::TokenKind;
-    use holix_pdf_rs::ocr_pipeline::{MirageOcrBackend, MirageOcrResult, NeedleBackend};
-    use holix_pdf_rs::parser::{PageRasterizer, PdfAccessError, RasterPage};
-    use holix_pdf_rs::{PdfEngineConfig, HolixPdfEngine};
-
-    struct TestRasterizer;
-    impl PageRasterizer for TestRasterizer {
-        fn page_count(&self, _bytes: &[u8]) -> Result<u32, PdfAccessError> {
-            Ok(1)
-        }
-        fn rasterize_page(
-            &self,
-            _bytes: &[u8],
-            _page_index: u32,
-        ) -> Result<RasterPage, PdfAccessError> {
-            RasterPage::new(
-                PageDims {
-                    width: 4,
-                    height: 4,
-                },
-                vec![0u8; 4 * 4 * 3],
-            )
-        }
-    }
-
-    struct TestOcr;
-    impl MirageOcrBackend for TestOcr {
-        fn recognize_tile(
-            &self,
-            _tile_rgb: &[u8],
-            _tile: TileRect,
-        ) -> Result<Vec<MirageOcrResult>, PdfAccessError> {
-            Ok(vec![MirageOcrResult {
-                raw_bbox: MirageBBox {
-                    x1: 0,
-                    y1: 0,
-                    x2: 500,
-                    y2: 500,
-                },
-                line_tokens: vec![120],
-                ocr_bps: 9100,
-                has_ungrounded_fields: false,
-                has_non_latin_fallback: false,
-            }])
-        }
-    }
-
-    struct TestNeedle;
-    impl NeedleBackend for TestNeedle {
-        fn infer_window(
-            &self,
-            _window: WindowSlice,
-            _line_tokens: &[u32],
-        ) -> Result<Option<u16>, PdfAccessError> {
-            Ok(Some(8500))
-        }
-    }
 
     #[test]
-    fn ingests_markdown_code_and_pdf_into_store() {
+    fn ingests_markdown_code_and_patches_perceptual_buffer() {
         let mut store = IndexStore::new();
         let mut next_id = 1;
         let md_ids = ingest_markdown_or_code(
@@ -1174,47 +1316,112 @@ mod tests {
         .unwrap();
         assert_eq!(md_ids.len(), 2);
 
-        let engine = HolixPdfEngine {
-            config: PdfEngineConfig {
-                tile_size: 4,
-                overlap: 0,
-                max_tiles_per_page: 2,
-                schema_overhead: 100,
-                system_tokens: 20,
-                oracle_gate: OracleGateConfig {
-                    min_ocr_bps: 8000,
-                    min_needle_bps: 7500,
-                    allow_none_needle_conf: false,
-                },
-            },
-            rasterizer: TestRasterizer,
-            ocr: TestOcr,
-            needle: TestNeedle,
-        };
-        let pdf_ids = ingest_pdf(
-            &mut store,
-            &engine,
-            20,
-            "paper.pdf".to_string(),
-            2,
-            b"%PDF-1.7\n",
-            false,
-            Some((0, 9)),
-            &mut next_id,
-        )
-        .unwrap();
-        assert_eq!(pdf_ids.len(), 1);
-        assert_eq!(
-            store.projection(pdf_ids[0]).unwrap().kinds,
-            vec![TokenKind::Semantic]
-        );
-
         let mut buf = [1u8, 2, 3, 4];
         assert!(!patch_perceptual_buffer(
             &mut buf,
             &[ResidualOp { offset: 9, byte: 0 }]
         ));
         assert_eq!(buf, [1, 2, 3, 4]);
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn ingests_pdf_pages_with_prose_folding_and_scanned_opaque_marker() {
+        use super::ingest_pdf_text_pages;
+        use holix_core_verified::coords::Coordinate;
+        use holix_core_verified::tokens::TokenKind;
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        fn build_two_page_pdf() -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Courier",
+            });
+            let resources_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            });
+
+            let c1 = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![50.into(), 700.into()]),
+                    Operation::new(
+                        "Tj",
+                        vec![Object::string_literal(
+                            "Distributed Consensus JIRA-402 quorum recovery protocol verified successfully.",
+                        )],
+                    ),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let c1_id = doc.add_object(Stream::new(dictionary! {}, c1.encode().unwrap()));
+            let p1_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => c1_id,
+            });
+
+            let c2 = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![50.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("scan")]),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let c2_id = doc.add_object(Stream::new(dictionary! {}, c2.encode().unwrap()));
+            let p2_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => c2_id,
+            });
+
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![p1_id.into(), p2_id.into()],
+                    "Count" => 2,
+                    "Resources" => resources_id,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).unwrap();
+            buf
+        }
+
+        let pdf_bytes = build_two_page_pdf();
+        let mut store = IndexStore::new();
+        let mut next_id = 1;
+        let ids = ingest_pdf_text_pages(
+            &mut store,
+            20,
+            "paper.pdf".to_string(),
+            2,
+            &pdf_bytes,
+            &mut next_id,
+        )
+        .unwrap();
+        assert!(ids.len() >= 3);
+        let p1 = store.projection(ids[1]).unwrap();
+        assert_eq!(p1.kinds, vec![TokenKind::Semantic]);
+        assert!(matches!(p1.coord, Coordinate::PdfRegion { page: 1, .. }));
+        assert!(p1.label.contains("JIRA-402"));
+
+        let p2 = store.projection(*ids.last().unwrap()).unwrap();
+        assert_eq!(p2.kinds, vec![TokenKind::OpaqueTransport]);
+        assert!(matches!(p2.coord, Coordinate::PdfRegion { page: 2, .. }));
     }
 
     #[cfg(feature = "tree-sitter-ast")]

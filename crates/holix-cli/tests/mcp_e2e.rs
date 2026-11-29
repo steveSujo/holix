@@ -803,6 +803,8 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         });
         let mut child = Command::new(bin)
             .arg("serve")
+            .env("USERPROFILE", &base)
+            .env("HOME", &base)
             .current_dir(&local_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -894,6 +896,8 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     });
     let mut child = Command::new(bin)
         .arg("serve")
+        .env("USERPROFILE", &base)
+        .env("HOME", &base)
         .current_dir(&local_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1025,6 +1029,174 @@ fn semantic_memory_link_blackboard_and_annotations_roundtrip() {
 
     let bb_query = parse_payload(4);
     assert_eq!(bb_query["entries"].as_array().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn build_test_three_page_pdf() -> Vec<u8> {
+    let page_texts = [
+        "Overview page describing architecture and general system boundaries.",
+        "Page two needle JIRA-9942 reports quorum threshold 0.875 for cluster recovery.",
+        "scan",
+    ];
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    // 1: Catalog, 2: Pages, 3: Font
+    objects.push(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec());
+    let kids: Vec<String> = (0..page_texts.len())
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push(
+        format!(
+            "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+            kids.join(" "),
+            page_texts.len()
+        )
+        .into_bytes(),
+    );
+    objects.push(
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_vec(),
+    );
+    for (i, text) in page_texts.iter().enumerate() {
+        let page_obj = 4 + i * 2;
+        let stream_obj = page_obj + 1;
+        let escaped = text.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+        let stream = format!("BT\n/F1 12 Tf\n72 720 Td\n({escaped}) Tj\nET\n");
+        objects.push(
+            format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /MediaBox [0 0 612 792] /Contents {stream_obj} 0 R >>\nendobj\n"
+            )
+            .into_bytes(),
+        );
+        objects.push(
+            format!(
+                "{stream_obj} 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+                stream.len()
+            )
+            .into_bytes(),
+        );
+    }
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len() + 1);
+    offsets.push(0usize);
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj);
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn mcp_pdf_page_hydration_and_scanned_opaque_marker() {
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let base = std::env::temp_dir().join(format!("holix_pdf_pages_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("doc.pdf"), build_test_three_page_pdf()).unwrap();
+
+    let ingest_out = Command::new(bin)
+        .args(["ingest", "."])
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert!(
+        ingest_out.status.success(),
+        "ingest failed: {}",
+        String::from_utf8_lossy(&ingest_out.stderr)
+    );
+
+    let reqs = vec![
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "holix_discover",
+                "arguments": { "query": "JIRA-9942", "max_token_budget": 256 }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "holix_hydrate",
+                "arguments": { "ref": "holix://local/doc.pdf#p:2", "discovery_mode": true }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "holix_hydrate",
+                "arguments": { "ref": "holix://local/doc.pdf#p:2", "discovery_mode": false }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "holix_unfold",
+                "arguments": { "ref": "holix://local/doc.pdf#p:3" }
+            }
+        }),
+    ];
+
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for r in &reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4);
+
+    let disc_resp: Value = serde_json::from_str(lines[0]).unwrap();
+    let disc: Value =
+        serde_json::from_str(disc_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = disc["projections"].as_array().unwrap();
+    assert!(!projs.is_empty());
+    assert!(projs
+        .iter()
+        .any(|p| p["ref"].as_str() == Some("holix://local/doc.pdf#p:2")));
+
+    let blocked_resp: Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(
+        blocked_resp["error"].is_object()
+            || blocked_resp["result"]["isError"].as_bool() == Some(true)
+    );
+
+    let hyd_resp: Value = serde_json::from_str(lines[2]).unwrap();
+    let hyd: Value =
+        serde_json::from_str(hyd_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(hyd["text"].as_str().unwrap().contains("JIRA-9942"));
+    assert!(hyd["text"].as_str().unwrap().contains("0.875"));
+
+    let unfold_resp: Value = serde_json::from_str(lines[3]).unwrap();
+    let unfold: Value =
+        serde_json::from_str(unfold_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    let unfold_projs = unfold["projections"].as_array().unwrap();
+    assert!(!unfold_projs.is_empty());
+    assert!(unfold_projs[0]["label"].as_str().unwrap().contains("opaque"));
 
     let _ = std::fs::remove_dir_all(&base);
 }

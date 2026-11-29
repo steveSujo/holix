@@ -16,9 +16,8 @@ name = "holix"
 path = "src/main.rs"
 
 [dependencies]
-holix-core-verified = { version = "1.3.0", path = "../holix-core-verified" }
-holix-pdf-rs = { version = "1.3.0", path = "../holix-pdf-rs" }
-holix-rs = { version = "1.3.0", path = "../holix-rs", features = ["sqlite", "csv-xlsx", "email", "semantic"] }
+holix-core-verified = { version = "1.4.0", path = "../holix-core-verified" }
+holix-rs = { version = "1.4.0", path = "../holix-rs", features = ["sqlite", "csv-xlsx", "email", "semantic", "pdf"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use holix_core_verified::coords::{Coordinate, Modality};
 use holix_core_verified::lattice::{EdgeRole, NodeRefCore};
 use holix_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
-use holix_core_verified::tokens::TokenKind;
 use holix_rs::blackboard::{retrieve_context_filtered, BlackboardEntry};
 use holix_rs::hydrate::{hydrate_span_bounds, HydrateError, DEFAULT_MAX_HYDRATE_BYTES};
 use holix_rs::ingest::{ingest_markdown_or_code, ingest_yaml};
@@ -18,7 +17,7 @@ use holix_rs::persist::{
     content_hash_64, load_snapshot, load_snapshot_readonly, save_snapshot, IndexSnapshot,
     StreamingHash64,
 };
-use holix_rs::store::{AssetRecord, FoldedProjection, IndexStore};
+use holix_rs::store::{FoldedProjection, IndexStore};
 
 use crate::registry::{
     global_registry_path, load_merged_mounts, local_mounts_path, normalize_mount_path,
@@ -130,44 +129,52 @@ pub(crate) fn ingest_single_file_into_snapshot(
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
 
     let new_ids = if is_pdf {
-        store
-            .register_asset(AssetRecord {
-                asset_id,
-                modality: Modality::Pdf,
-                payload_len: bytes.len() as u64,
-                uri: uri.clone(),
-                mtime_ms,
-                locator: None,
-                immutable: false,
-                tags: std::collections::BTreeMap::new(),
-            })
-            .map_err(|e| format!("{e:?}"))?;
-        let proj_id = next_proj_id;
-        let kind = if holix_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
-            TokenKind::Semantic
-        } else {
-            TokenKind::OpaqueTransport
-        };
-        store
-            .insert_projection(FoldedProjection {
-                id: proj_id,
-                asset_id,
-                modality: Modality::Pdf,
-                extractor_id: 2,
-                coord: Coordinate::BinarySpan {
-                    byte_offset: 0,
-                    length: bytes.len() as u64,
-                },
-                layer_tokens: vec![16],
-                kinds: vec![kind],
-                label: format!(
-                    "pdf:{} ({} bytes)",
-                    file_path.file_name().and_then(|n| n.to_str()).unwrap_or("doc.pdf"),
-                    bytes.len()
-                ),
-            })
-            .map_err(|e| format!("{e:?}"))?;
-        vec![proj_id]
+        match holix_rs::ingest::ingest_pdf_text_pages(
+            &mut store,
+            asset_id,
+            uri.clone(),
+            2,
+            bytes,
+            &mut next_proj_id,
+        ) {
+            Ok(ids) => ids,
+            Err(_) => {
+                // Fail closed with an OpaqueTransport marker when a PDF lacks valid page tables.
+                store
+                    .register_asset(holix_rs::store::AssetRecord {
+                        asset_id,
+                        modality: Modality::Pdf,
+                        payload_len: bytes.len() as u64,
+                        uri: uri.clone(),
+                        mtime_ms,
+                        locator: None,
+                        immutable: false,
+                        tags: std::collections::BTreeMap::new(),
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+                let proj_id = next_proj_id;
+                store
+                    .insert_projection(FoldedProjection {
+                        id: proj_id,
+                        asset_id,
+                        modality: Modality::Pdf,
+                        extractor_id: 2,
+                        coord: Coordinate::BinarySpan {
+                            byte_offset: 0,
+                            length: bytes.len() as u64,
+                        },
+                        layer_tokens: vec![16],
+                        kinds: vec![holix_core_verified::tokens::TokenKind::OpaqueTransport],
+                        label: format!(
+                            "pdf:{} [invalid/opaque] ({} bytes)",
+                            file_path.file_name().and_then(|n| n.to_str()).unwrap_or("doc.pdf"),
+                            bytes.len()
+                        ),
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+                vec![proj_id]
+            }
+        }
     } else if let Some(ext) = file_path
         .extension()
         .and_then(|e| e.to_str())
@@ -568,6 +575,9 @@ fn hydrate_from_repo(
     discovery_mode: bool,
     max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
+    if !holix_core_verified::retrieval::allow_raw_hydration(discovery_mode) {
+        return Err(format!("{:?}", HydrateError::DiscoveryModeBlocked));
+    }
     let proj = repo
         .cache
         .store
@@ -578,9 +588,6 @@ fn hydrate_from_repo(
         .store
         .asset(proj.asset_id)
         .ok_or_else(|| format!("{:?}", HydrateError::UnknownAsset))?;
-    let (offset, len) =
-        hydrate_span_bounds(proj.coord, asset.payload_len, discovery_mode, max_bytes)
-            .map_err(|e| format!("{e:?}"))?;
     let file_path = resolve_asset_file_path(repo, &asset.uri);
     let mut file = File::open(&file_path).map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
     let actual_len = file
@@ -606,6 +613,17 @@ fn hydrate_from_repo(
             return Err(format!("{:?}", HydrateError::StaleContentHash));
         }
     }
+    if let Coordinate::PdfRegion { page, .. } = proj.coord {
+        let page_bytes = holix_rs::ingest::extract_pdf_page_text(&file_path, page)
+            .map_err(|e| format!("{e:?}"))?;
+        if page_bytes.len() as u64 > max_bytes {
+            return Err(format!("{:?}", HydrateError::SpanExceedsMaxBytes));
+        }
+        return Ok(page_bytes);
+    }
+    let (offset, len) =
+        hydrate_span_bounds(proj.coord, asset.payload_len, discovery_mode, max_bytes)
+            .map_err(|e| format!("{e:?}"))?;
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
     let cap = usize::try_from(len).map_err(|_| format!("{:?}", HydrateError::SpanExceedsMaxBytes))?;
