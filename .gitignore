@@ -1,8 +1,8 @@
 # Build & formal caches
 /target/
-/.singular/
+/.holix/
 formal/.lake/
-formal/SingularGenerated/
+formal/HolixGenerated/
 **/*.llbc
 
 # Gitignored rough docs (epic-skeleton / read-manifest)
