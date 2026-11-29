@@ -263,6 +263,107 @@ pub fn decode_kinds(s: &str) -> Result<Vec<TokenKind>, PersistError> {
         .collect()
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Serializes `tags` deterministically as a compact JSON object without requiring `serde_json`.
+pub fn encode_tags_json(tags: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("{");
+    for (idx, (k, v)) in tags.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(&mut out, k);
+        out.push(':');
+        push_json_escaped(&mut out, v);
+    }
+    out.push('}');
+    out
+}
+
+fn parse_json_str(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String, PersistError> {
+    if chars.next() != Some('"') {
+        return Err(PersistError::CorruptSchema("expected JSON string".into()));
+    }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Ok(out),
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => return Err(PersistError::CorruptSchema("unterminated JSON escape".into())),
+            },
+            c => out.push(c),
+        }
+    }
+    Err(PersistError::CorruptSchema("unterminated JSON string".into()))
+}
+
+/// Parses a JSON object emitted by `encode_tags_json` into a `BTreeMap<String, String>`.
+pub fn decode_tags_json(raw: &str) -> Result<BTreeMap<String, String>, PersistError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(BTreeMap::new());
+    }
+    let mut chars = trimmed.chars().peekable();
+    if chars.next() != Some('{') {
+        return Err(PersistError::CorruptSchema("tags_json must start with '{'".into()));
+    }
+    let mut out = BTreeMap::new();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'}') {
+            chars.next();
+            break;
+        }
+        let key = parse_json_str(&mut chars)?;
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.next() != Some(':') {
+            return Err(PersistError::CorruptSchema("expected ':' in tags_json".into()));
+        }
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        let val = parse_json_str(&mut chars)?;
+        out.insert(key, val);
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            Some(&',') => {
+                chars.next();
+            }
+            Some(&'}') => {
+                chars.next();
+                break;
+            }
+            _ => return Err(PersistError::CorruptSchema("expected ',' or '}' in tags_json".into())),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "sqlite")]
 pub mod sqlite_db {
     use std::path::Path;
@@ -271,8 +372,8 @@ pub mod sqlite_db {
     use holix_core_verified::lattice::NodeRefCore;
 
     use super::{
-        decode_coord, decode_kinds, encode_coord, encode_kinds, modality_to_str, role_to_str,
-        str_to_modality, str_to_role, IndexSnapshot, PersistError,
+        decode_coord, decode_kinds, decode_tags_json, encode_coord, encode_kinds, encode_tags_json,
+        modality_to_str, role_to_str, str_to_modality, str_to_role, IndexSnapshot, PersistError,
     };
     use crate::blackboard::BlackboardEntry;
     use crate::lattice_index::ConceptNode;
@@ -300,7 +401,10 @@ pub mod sqlite_db {
                  content_hash TEXT NOT NULL,
                  payload_len INTEGER NOT NULL,
                  modality TEXT NOT NULL,
-                 mtime_ms INTEGER NOT NULL DEFAULT 0
+                 mtime_ms INTEGER NOT NULL DEFAULT 0,
+                 locator TEXT,
+                 immutable INTEGER NOT NULL DEFAULT 0,
+                 tags_json TEXT NOT NULL DEFAULT '{}'
              );
              CREATE TABLE IF NOT EXISTS roots (
                  path TEXT PRIMARY KEY
@@ -353,6 +457,18 @@ pub mod sqlite_db {
             "ALTER TABLE assets ADD COLUMN mtime_ms INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN locator TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN immutable INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         Ok(conn)
     }
 
@@ -377,8 +493,9 @@ pub mod sqlite_db {
         }
 
         for (asset, hash) in snap.assets.values() {
+            let tags_json = encode_tags_json(&asset.tags);
             tx.execute(
-                "INSERT INTO assets (asset_id, uri, content_hash, payload_len, modality, mtime_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO assets (asset_id, uri, content_hash, payload_len, modality, mtime_ms, locator, immutable, tags_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     i64::try_from(asset.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
                     asset.uri,
@@ -386,6 +503,9 @@ pub mod sqlite_db {
                     i64::try_from(asset.payload_len).map_err(|_| PersistError::CorruptSchema("payload_len overflow".into()))?,
                     modality_to_str(asset.modality),
                     i64::try_from(asset.mtime_ms).map_err(|_| PersistError::CorruptSchema("mtime_ms overflow".into()))?,
+                    asset.locator,
+                    i64::from(asset.immutable),
+                    tags_json,
                 ],
             )
             .map_err(map_sql)?;
@@ -512,6 +632,9 @@ pub mod sqlite_db {
     fn read_snapshot_from_conn(conn: &Connection) -> Result<IndexSnapshot, PersistError> {
         let mut snap = IndexSnapshot::default();
         let has_mtime = has_column(conn, "assets", "mtime_ms")?;
+        let has_locator = has_column(conn, "assets", "locator")?;
+        let has_immutable = has_column(conn, "assets", "immutable")?;
+        let has_tags = has_column(conn, "assets", "tags_json")?;
         let has_roots: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='roots')",
@@ -532,12 +655,14 @@ pub mod sqlite_db {
         }
 
         {
-            let sql = if has_mtime {
-                "SELECT asset_id, uri, content_hash, payload_len, modality, mtime_ms FROM assets ORDER BY asset_id"
-            } else {
-                "SELECT asset_id, uri, content_hash, payload_len, modality, 0 FROM assets ORDER BY asset_id"
-            };
-            let mut stmt = conn.prepare(sql).map_err(map_sql)?;
+            let mtime_expr = if has_mtime { "mtime_ms" } else { "0" };
+            let locator_expr = if has_locator { "locator" } else { "NULL" };
+            let immutable_expr = if has_immutable { "immutable" } else { "0" };
+            let tags_expr = if has_tags { "tags_json" } else { "'{}'" };
+            let sql = format!(
+                "SELECT asset_id, uri, content_hash, payload_len, modality, {mtime_expr}, {locator_expr}, {immutable_expr}, {tags_expr} FROM assets ORDER BY asset_id"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
             let rows = stmt
                 .query_map([], |row| {
                     let asset_id: i64 = row.get(0)?;
@@ -546,11 +671,25 @@ pub mod sqlite_db {
                     let payload_len: i64 = row.get(3)?;
                     let modality: String = row.get(4)?;
                     let mtime_ms: i64 = row.get(5)?;
-                    Ok((asset_id, uri, hash_hex, payload_len, modality, mtime_ms))
+                    let locator: Option<String> = row.get(6)?;
+                    let immutable: i64 = row.get(7)?;
+                    let tags_json: String = row.get(8)?;
+                    Ok((
+                        asset_id,
+                        uri,
+                        hash_hex,
+                        payload_len,
+                        modality,
+                        mtime_ms,
+                        locator,
+                        immutable != 0,
+                        tags_json,
+                    ))
                 })
                 .map_err(map_sql)?;
             for row in rows {
-                let (id, uri, hash_hex, len, mod_s, mtime_i) = row.map_err(map_sql)?;
+                let (id, uri, hash_hex, len, mod_s, mtime_i, locator, immutable, tags_json) =
+                    row.map_err(map_sql)?;
                 let asset_id = u64::try_from(id)
                     .map_err(|_| PersistError::CorruptSchema("negative asset_id".into()))?;
                 let payload_len = u64::try_from(len)
@@ -558,6 +697,7 @@ pub mod sqlite_db {
                 let mtime_ms = u64::try_from(mtime_i).unwrap_or(0);
                 let hash = u64::from_str_radix(&hash_hex, 16)
                     .map_err(|_| PersistError::CorruptSchema("bad content_hash".into()))?;
+                let tags = decode_tags_json(&tags_json)?;
                 snap.assets.insert(
                     asset_id,
                     (
@@ -567,6 +707,9 @@ pub mod sqlite_db {
                             payload_len,
                             uri,
                             mtime_ms,
+                            locator,
+                            immutable,
+                            tags,
                         },
                         hash,
                     ),
@@ -769,14 +912,20 @@ pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistErr
             out.push_str(&format!("R|{}\n", root.replace('\n', " ")));
         }
         for (asset, hash) in snap.assets.values() {
+            let loc = asset.locator.as_deref().unwrap_or("").replace('|', " ").replace('\n', " ");
+            let imm = u8::from(asset.immutable);
+            let tags = encode_tags_json(&asset.tags).replace('|', " ").replace('\n', " ");
             out.push_str(&format!(
-                "A|{}|{}|{}|{}|{:016x}|{}\n",
+                "A|{}|{}|{}|{}|{:016x}|{}|{}|{}|{}\n",
                 asset.asset_id,
                 modality_to_str(asset.modality),
                 asset.payload_len,
                 asset.uri.replace('\n', " "),
                 hash,
-                asset.mtime_ms
+                asset.mtime_ms,
+                loc,
+                imm,
+                tags,
             ));
         }
         for proj in snap.projections.values() {
@@ -842,7 +991,8 @@ fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
                     snap.roots.insert((*root).to_string());
                 }
                 ["A", id_s, mod_s, len_s, uri, hash_s]
-                | ["A", id_s, mod_s, len_s, uri, hash_s, _] => {
+                | ["A", id_s, mod_s, len_s, uri, hash_s, _]
+                | ["A", id_s, mod_s, len_s, uri, hash_s, _, _, _, _] => {
                     let asset_id: u64 = id_s
                         .parse()
                         .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
@@ -852,6 +1002,16 @@ fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
                     let hash = u64::from_str_radix(hash_s, 16)
                         .map_err(|_| PersistError::CorruptSchema(line.to_string()))?;
                     let mtime_ms: u64 = parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let locator = parts
+                        .get(7)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (*s).to_string());
+                    let immutable = parts.get(8).is_some_and(|s| *s == "1");
+                    let tags = parts
+                        .get(9)
+                        .map(|s| decode_tags_json(s))
+                        .transpose()?
+                        .unwrap_or_default();
                     snap.assets.insert(
                         asset_id,
                         (
@@ -861,6 +1021,9 @@ fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
                                 payload_len,
                                 uri: (*uri).to_string(),
                                 mtime_ms,
+                                locator,
+                                immutable,
+                                tags,
                             },
                             hash,
                         ),
@@ -929,6 +1092,9 @@ mod tests {
                     payload_len: bytes.len() as u64,
                     uri: "src/main.rs".to_string(),
                     mtime_ms: 1234,
+                    locator: None,
+                    immutable: false,
+                    tags: std::collections::BTreeMap::new(),
                 },
                 hash,
             ),
@@ -963,5 +1129,38 @@ mod tests {
         let (store, _, _, next_id) = loaded.restore().unwrap();
         assert_eq!(next_id, 11);
         assert!(store.projection(10).is_some());
+    }
+
+    #[test]
+    fn migrates_and_round_trips_locator_immutable_and_tags() {
+        let mut snap = IndexSnapshot::default();
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("customer_id".to_string(), "cust-42".to_string());
+        tags.insert("doc_type".to_string(), "invoice".to_string());
+
+        snap.assets.insert(
+            5,
+            (
+                AssetRecord {
+                    asset_id: 5,
+                    modality: Modality::Text,
+                    payload_len: 128,
+                    uri: "invoices/2026/inv-42.md".to_string(),
+                    mtime_ms: 0,
+                    locator: Some("s3://bucket/sha256-deadbeef".to_string()),
+                    immutable: true,
+                    tags,
+                },
+                0xdead_beef,
+            ),
+        );
+
+        let tmp = std::env::temp_dir().join("holix_m10_persist_tags_test.db");
+        let _ = std::fs::remove_file(&tmp);
+        save_snapshot(&tmp, &snap).unwrap();
+        let loaded = super::load_snapshot_readonly(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(loaded.assets, snap.assets);
     }
 }

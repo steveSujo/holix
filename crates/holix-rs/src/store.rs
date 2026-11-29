@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use holix_core_verified::coords::{validate_coordinate, Coordinate, Modality};
 use holix_core_verified::retrieval::CandidateCore;
@@ -22,6 +22,9 @@ pub struct AssetRecord {
     pub payload_len: u64,
     pub uri: String,
     pub mtime_ms: u64,
+    pub locator: Option<String>,
+    pub immutable: bool,
+    pub tags: BTreeMap<String, String>,
 }
 
 /// Multi-layer folded token projection anchored to a validated asset coordinate.
@@ -200,6 +203,9 @@ mod tests {
                 payload_len: 100,
                 uri: "docs/spec.md".to_string(),
                 mtime_ms: 0,
+                locator: None,
+                immutable: false,
+                tags: std::collections::BTreeMap::new(),
             })
             .unwrap();
 

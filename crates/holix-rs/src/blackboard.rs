@@ -168,6 +168,9 @@ mod tests {
                 payload_len: 64,
                 uri: "src/lib.rs".to_string(),
                 mtime_ms: 0,
+                locator: None,
+                immutable: false,
+                tags: std::collections::BTreeMap::new(),
             })
             .unwrap();
         store

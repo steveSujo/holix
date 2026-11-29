@@ -155,6 +155,9 @@ mod tests {
                 payload_len: 50,
                 uri: "a.md".to_string(),
                 mtime_ms: 0,
+                locator: None,
+                immutable: false,
+                tags: std::collections::BTreeMap::new(),
             })
             .unwrap();
         store
@@ -164,6 +167,9 @@ mod tests {
                 payload_len: 50,
                 uri: "b.pdf".to_string(),
                 mtime_ms: 0,
+                locator: None,
+                immutable: false,
+                tags: std::collections::BTreeMap::new(),
             })
             .unwrap();
         store
