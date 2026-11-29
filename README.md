@@ -18,7 +18,7 @@ The workspace splits formal invariants, runtime indexing, and transport into thr
 | Layer | Crates / Modules | Responsibility | Verification |
 | :--- | :--- | :--- | :--- |
 | Layer 1 | `holix-core-verified` | Pure `#![no_std]` math for coordinate bounds, token packing, concept DAG acyclicity (`src_rank < dst_rank`), and hydration gates | Charon/Aeneas extraction into Lean 4 (`HolixSpec`, `HolixProofs`, `--wfail`, 0 `sorry`) |
-| Layer 2 | `holix-rs`, `holix-pdf-rs` | SQLite WAL + `FTS5` index persistence, `BlobSource` lazy hydration, push `ingest_bytes`, Tree-sitter AST, YAML, CSV/XLSX, EML slicers, and PDF tile rasterizer | Unit tests and Kani bounded model checking (`default-unwind = 1`) |
+| Layer 2 | `holix-rs` | SQLite WAL + `FTS5` index persistence, `BlobSource` lazy hydration, push `ingest_bytes`, Tree-sitter AST, YAML, CSV/XLSX, EML slicers, pure-Rust PDF page text extraction (`lopdf`), TextTiling prose folding, and `OrionRouter` (`orion-vdb`) | Unit tests and Kani bounded model checking (`default-unwind = 1`) |
 | Layer 3 | `holix-cli` | CLI binary (`holix`) and MCP `2026-07-28` JSON-RPC stdio server (`holix serve`) | Integration and piped stdio E2E tests |
 
 ## Complexity
@@ -86,36 +86,42 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
 
 | Crate | Feature | Purpose |
 | :--- | :--- | :--- |
-| `holix-rs` | `sqlite` | Enables SQLite WAL snapshot persistence and `FTS5` `projections_fts` search |
+| `holix-rs` | `sqlite` *(default)* | Enables SQLite WAL snapshot persistence and `FTS5` `projections_fts` search |
+| `holix-rs` | `semantic` *(default)* | Enables `orion-vdb` HNSW vector routing (`.holix/router.vdb`) and hybrid RRF discovery |
+| `holix-rs` | `pdf` *(enabled in `holix-cli`)* | Pure-Rust per-page PDF text extraction (`lopdf`), structural outline, and `#p:N` hydration |
 | `holix-rs` | `tree-sitter-ast` | Slices `.rs`, `.py`, and `.md` via Tree-sitter syntax trees |
 | `holix-rs` | `csv-xlsx` | Slices `.csv` and `.xlsx` (`calamine`) into 50-row chunks with searchable header and cell previews |
 | `holix-rs` | `email` | Slices `.eml` headers (folded RFC 5322 lines) and text bodies while stubbing base64 MIME attachments |
-| `holix-pdf-rs` | `hayro-raster` | Enables pure-Rust PDF page rasterization via `hayro` |
-| `holix-pdf-rs` | `cactus-ffi` | Enables `memmap2` IPC bindings for external OCR workers |
+
+`holix-rs` with `--no-default-features` stays strictly zero-dependency.
 
 ## Key Features
 
 - **Federated Mounts:** Upstream repositories mount read-only (`ro`) and a global Markdown DMZ repository mounts read-write (`rw`) through `~/.holix/registry.toml` and `.holix/mounts.toml`. Each mount keeps its own SQLite connection and namespace, which prevents asset ID collisions and `SQLITE_BUSY` contention.
 - **Portable `holix://` URIs:** References use `holix://<repo>/<rel-path>#<anchor>` with `#b:start-end`, `#p:page`, `#t:start-end`, `#symbol`, and `@concept/<label>` anchors. Path normalization strips Windows verbatim prefixes and matches relative paths across Windows and WSL2, with `stale_anchor` fallback when line offsets drift.
 - **Passive Delta Sync:** Reads run lazy `mtime_ms` and root checks on disk instead of spawning background daemons or `notify` watcher threads. Edits, new files, and deletions sync on the next MCP read, and `immutable == true` object-store assets skip filesystem `metadata` checks altogether.
-- **Sub-2 ms `FTS5` and Faceted Tag Filtering:** `projections_fts` indexes projection labels and asset URIs atomically inside SQLite transactions using quoted prefix queries (`"SKU-9042"*`) and key-value `tags` filters.
+- **Sub-2 ms `FTS5` and Faceted Tag Filtering:** `projections_fts` indexes projection labels and asset URIs atomically inside SQLite transactions using quoted prefix queries (`"TASK-9042"*`) and key-value `tags` filters.
 - **Global DMZ Issue Tracking:** `holix dmz init <path>` scaffolds a Git-ready Markdown repository, and `holix_report` atomically writes YAML-frontmatter `.md` reports into an `rw` DMZ mount before indexing them locally. Writes to `ro` mounts fail closed with `ReadOnlyMountBlocked`.
 
 ## MCP Tools (`holix serve`)
 
 | Tool | Purpose |
 | :--- | :--- |
-| `holix_ingest` | Index files or directories into `.holix/index.db` |
-| `holix_discover` | Run token-budgeted search across local and mounted repos (`repo`, `include_mounts`, `tags`, `ref`) |
+| `holix_ingest` | Index files or directories into `.holix/index.db` and `.holix/router.vdb` (`no_semantic` opt-out) |
+| `holix_discover` | Run token-budgeted hybrid search across local and mounted repos (`repo`, `include_mounts`, `tags`, `ref`, `expand_hops`) |
 | `holix_unfold` | Expand folded projection layers within `max_token_budget` |
-| `holix_hydrate` | Perform fail-closed raw byte reads from disk (`discovery_mode: false`, `ref` self-healing) |
-| `holix_annotate` | Write `ConceptNode` entries, upward edges, and blackboard notes |
+| `holix_hydrate` | Perform fail-closed raw byte or `#p:N` page reads (`discovery_mode: false`, `ref` self-healing) |
+| `holix_annotate` | Write anchored `warn`/`override`/`info` notes on `holix://` URIs, `ConceptNode` entries, and upward edges |
+| `holix_link` | Manage cross-document semantic edges (`create`, `list`, `auto_entities`) |
+| `holix_blackboard` | Store and query session or project memory (`write`, `query`, `resolve`, `supersede`) |
 | `holix_concepts` | Query full concept `gist`, upward edges, `evidence_proj_ids`, and blackboard notes |
 | `holix_report` | Write and auto-ingest cross-repo bug or workaround `.md` reports to an `rw` DMZ mount |
 
 ## CLI Reference and Quickstart
 
-Install the CLI from crates.io or from the workspace:
+**Prebuilt Binaries:** Download `v1.4.0` archives and `.sha256` checksums for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/steveSujo/holix/releases/latest).
+
+Or install from crates.io:
 
 ```bash
 cargo install holix-cli --locked
@@ -129,7 +135,8 @@ cargo install --path crates/holix-cli --locked
 
 | Command | Action |
 | :--- | :--- |
-| `holix ingest .` | Slice and index the current repository into `.holix/index.db` |
+| `holix ingest . [--no-semantic]` | Slice and index the current repository into `.holix/index.db` and `.holix/router.vdb` |
+| `holix reindex` | Clean-rebuild `.holix/router.vdb` from the current `.holix/index.db` |
 | `holix find <query> [--prefix <p>] [--tag k=v] [--json]` | Run one-shot `FTS5` + tag queries without starting MCP JSON-RPC |
 | `holix status` | Print indexed asset, projection, concept, edge, and blackboard counts |
 | `holix dmz init <dmz-path>` | Initialize a Git-ready DMZ Markdown repository |
@@ -143,13 +150,13 @@ Quick CLI walkthrough:
 
 ```bash
 holix ingest .
-holix find "SKU-9042" --json
+holix find "TASK-9042" --json
 ```
 
 Example output:
 
 ```json
-[{"proj_id":42,"uri":"catalog.csv","label":"csv rows:1-2 | sku,supplier,price_usd,lead_days | SKU-9042,ApexForge,1420,14","coord":{"kind":"text_range","start_char":0,"end_char":72}}]
+[{"proj_id":42,"uri":"records.csv","label":"csv rows:1-2 | id,owner,status,priority | TASK-9042,platform-core,open,p1","coord":{"kind":"text_range","start_char":0,"end_char":72}}]
 ```
 
 ## Needle-in-a-Haystack Benchmark
