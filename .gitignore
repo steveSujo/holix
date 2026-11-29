@@ -12,6 +12,7 @@ formal/HolixGenerated/
 
 # Gitignored rough docs & local reports (epic-skeleton / read-manifest)
 .agents/
+docs/
 reports/
 AGENTS.md
 ROADMAP.md
