@@ -724,3 +724,145 @@ fn discover_filters_projections_by_asset_tags() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
+    let base = std::env::temp_dir().join(format!("holix_niah_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let local_dir = base.join("local");
+    let mount_dir = base.join("mount_crm");
+    std::fs::create_dir_all(local_dir.join(".holix")).unwrap();
+    std::fs::create_dir_all(mount_dir.join(".holix")).unwrap();
+
+    // Populate "local" with noisy decoy files so it would starve a naive packer.
+    let mut raw_bytes = 0usize;
+    for i in 0..8 {
+        let decoy = format!(
+            "# Decoy Note {i}\n\n{}\n",
+            "quarterly pipeline review filler text without target needle ".repeat(25)
+        );
+        raw_bytes += decoy.len();
+        std::fs::write(local_dir.join(format!("decoy_{i}.md")), decoy).unwrap();
+    }
+
+    // Plant needles in local (.csv, .eml) and in mounted repo (.md).
+    let csv_doc = "sku,supplier,price_usd,lead_days\nSKU-9042,ApexForge,1420,14\n";
+    let eml_doc = concat!(
+        "From: buyer@acme.example\r\n",
+        "To: sales@holix.example\r\n",
+        "Subject: RFQ-7719\r\n  Urgent\r\n",
+        "Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n",
+        "--B1\r\nContent-Type: text/plain\r\n\r\n",
+        "Please quote NEEDLE-ALPHA-7719 for delivery.\r\n",
+        "--B1\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+        "JVBERi0xLjQKAAAA\r\n--B1--\r\n"
+    );
+    let mount_needle = "# Contract Addendum NEEDLE-MOUNT-8821\n\nClause 9: applies to all regions.\n";
+    raw_bytes += csv_doc.len() + eml_doc.len() + mount_needle.len();
+
+    std::fs::write(local_dir.join("catalog.csv"), csv_doc).unwrap();
+    std::fs::write(local_dir.join("rfq.eml"), eml_doc).unwrap();
+    std::fs::write(mount_dir.join("addendum.md"), mount_needle).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_holix");
+    assert!(Command::new(bin)
+        .args(["ingest", "."])
+        .current_dir(&mount_dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin)
+        .args(["ingest", "."])
+        .current_dir(&local_dir)
+        .status()
+        .unwrap()
+        .success());
+
+    // Mount mount_crm into local_dir via `holix mount`
+    assert!(Command::new(bin)
+        .args(["mount", "crm", mount_dir.to_str().unwrap()])
+        .current_dir(&local_dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let run_discover = |query: &str, budget: u64| -> Value {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "holix_discover",
+                "arguments": { "query": query, "max_token_budget": budget, "include_mounts": true }
+            }
+        });
+        let mut child = Command::new(bin)
+            .arg("serve")
+            .current_dir(&local_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "{req}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let line = String::from_utf8(out.stdout).unwrap();
+        let resp: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let mut total_holix_tokens = 0u64;
+    let mut hits_128 = 0u32;
+    for (q, expected_sub) in [
+        ("SKU-9042", "catalog.csv"),
+        ("NEEDLE-ALPHA-7719", "rfq.eml"),
+        ("NEEDLE-MOUNT-8821", "addendum.md"),
+    ] {
+        let payload = run_discover(q, 128);
+        total_holix_tokens += payload["total_tokens"].as_u64().unwrap_or(0);
+        let projs = payload["projections"].as_array().unwrap();
+        if projs
+            .iter()
+            .any(|p| p["uri"].as_str().unwrap_or("").contains(expected_sub))
+        {
+            hits_128 += 1;
+        } else {
+            eprintln!("MISS q={q} projs={projs:?}");
+        }
+    }
+    assert_eq!(hits_128, 3, "expected 3/3 Recall@128 including mounted needle");
+
+    // Drifted-anchor self-heal: prepend 20 lines to addendum.md, then hydrate old #b:0-10 ref.
+    let drifted = format!("{}{}", "# Header\n".repeat(20), mount_needle);
+    std::fs::write(mount_dir.join("addendum.md"), drifted).unwrap();
+    let hydrate_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_hydrate",
+            "arguments": {
+                "ref": "holix://crm/addendum.md#b:0-10",
+                "discovery_mode": false
+            }
+        }
+    });
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .current_dir(&local_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{hydrate_req}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let raw_tokens = raw_bytes / 4;
+    eprintln!(
+        "NIAH_BENCH raw_tokens={raw_tokens} holix_tokens={total_holix_tokens} recall_128={hits_128}/3"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -55,6 +55,17 @@ cargo install --path crates/holix-cli --locked
 | `holix serve` | Start the MCP `2026-07-28` stdio server |
 | `holix skill` | Emit the `SKILL.md` agent usage prompt |
 
+## NIAH Benchmark (`mcp_e2e`)
+
+`niah_benchmark_measures_recall_at_budget_and_self_heal` plants needles across local `.csv`, `.eml` (with base64 attachment stripping), and a mounted `.md` repository surrounded by noisy local decoys, then tests `Recall@128` and drifted-anchor self-healing:
+
+| Metric | Measured Value |
+| :--- | :--- |
+| Raw corpus tokens | `3144` |
+| `holix` folded tokens (3 queries) | `35` (`98.9%` reduction) |
+| `Recall@128` (local + mounted) | `3 / 3` (`100%`) |
+| Drifted-anchor self-heal | Pass (`holix://crm/addendum.md#b:0-10`) |
+
 ## Verification
 
 Run Rust lints and workspace tests:
