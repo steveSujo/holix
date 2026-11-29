@@ -7,7 +7,7 @@ All notable releases for `holix` follow Semantic Versioning 2.0.0.
 ### Added
 - `csv-xlsx` feature in `holix-rs` slicing `.csv` and `.xlsx` (`calamine`) into 50-row chunks with header and cell previews in projection labels so spreadsheet values stay searchable.
 - `email` feature in `holix-rs` parsing folded RFC 5322 headers and text bodies while stubbing `Content-Transfer-Encoding: base64` MIME parts.
-- Automated Needle-in-a-Haystack E2E benchmark (`niah_benchmark_measures_recall_at_budget_and_self_heal`) proving `98.9%` token reduction (`3144 -> 35` tokens), `3 / 3` `Recall@128` across local and mounted repos, and drifted-anchor self-healing.
+- Automated Needle-in-a-Haystack E2E benchmark (`niah_benchmark_measures_recall_at_budget_and_self_heal`) proving `99.90%` token reduction (`168,287 -> 161` tokens across `discover + hydrate`), `3 / 3` `Recall@128` across local and mounted repos in `884 ms` (`--release`), and drifted-anchor self-healing.
 - Root `LICENSE-MIT` and `LICENSE-APACHE` files plus `crates.io` package metadata across all workspace crates.
 
 ## [0.12.0] - 2026-11-28

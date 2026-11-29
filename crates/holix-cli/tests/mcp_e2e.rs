@@ -734,15 +734,13 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     std::fs::create_dir_all(local_dir.join(".holix")).unwrap();
     std::fs::create_dir_all(mount_dir.join(".holix")).unwrap();
 
-    // Populate "local" with noisy decoy files so it would starve a naive packer.
+    // Populate "local" with a ~160k-token decoy corpus (40 files * ~16 KB each) so it tests real scale.
     let mut raw_bytes = 0usize;
-    for i in 0..8 {
-        let decoy = format!(
-            "# Decoy Note {i}\n\n{}\n",
-            "quarterly pipeline review filler text without target needle ".repeat(25)
-        );
+    let filler_block = "quarterly pipeline review filler text without target needle ".repeat(280);
+    for i in 0..40 {
+        let decoy = format!("# Decoy Note {i}\n\n{filler_block}\n");
         raw_bytes += decoy.len();
-        std::fs::write(local_dir.join(format!("decoy_{i}.md")), decoy).unwrap();
+        std::fs::write(local_dir.join(format!("decoy_{i:02}.md")), decoy).unwrap();
     }
 
     // Plant needles in local (.csv, .eml) and in mounted repo (.md).
@@ -812,26 +810,64 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
 
-    let mut total_holix_tokens = 0u64;
+    let t0 = std::time::Instant::now();
+    let mut total_discover_tokens = 0u64;
+    let mut total_hydrate_tokens = 0u64;
     let mut hits_128 = 0u32;
+    let mut matched_refs: Vec<String> = Vec::new();
     for (q, expected_sub) in [
         ("SKU-9042", "catalog.csv"),
         ("NEEDLE-ALPHA-7719", "rfq.eml"),
         ("NEEDLE-MOUNT-8821", "addendum.md"),
     ] {
         let payload = run_discover(q, 128);
-        total_holix_tokens += payload["total_tokens"].as_u64().unwrap_or(0);
+        total_discover_tokens += payload["total_tokens"].as_u64().unwrap_or(0);
         let projs = payload["projections"].as_array().unwrap();
-        if projs
+        if let Some(hit) = projs
             .iter()
-            .any(|p| p["uri"].as_str().unwrap_or("").contains(expected_sub))
+            .find(|p| p["uri"].as_str().unwrap_or("").contains(expected_sub))
         {
             hits_128 += 1;
+            if let Some(r) = hit["ref"].as_str() {
+                matched_refs.push(r.to_string());
+            }
         } else {
             eprintln!("MISS q={q} projs={projs:?}");
         }
     }
     assert_eq!(hits_128, 3, "expected 3/3 Recall@128 including mounted needle");
+
+    // Hydrate each matched ref via holix_hydrate and count hydrated tokens.
+    for r in &matched_refs {
+        let hreq = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "holix_hydrate",
+                "arguments": { "ref": r, "discovery_mode": false }
+            }
+        });
+        let mut hchild = Command::new(bin)
+            .arg("serve")
+            .current_dir(&local_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(hchild.stdin.as_mut().unwrap(), "{hreq}").unwrap();
+        let hout = hchild.wait_with_output().unwrap();
+        assert!(hout.status.success());
+        let hline = String::from_utf8(hout.stdout).unwrap();
+        let hresp: Value = serde_json::from_str(hline.lines().next().unwrap()).unwrap();
+        let hpayload: Value =
+            serde_json::from_str(hresp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let byte_len = hpayload["byte_len"].as_u64().unwrap_or(0);
+        total_hydrate_tokens += byte_len.div_ceil(4);
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+    let total_holix_tokens = total_discover_tokens + total_hydrate_tokens;
 
     // Drifted-anchor self-heal: prepend 20 lines to addendum.md, then hydrate old #b:0-10 ref.
     let drifted = format!("{}{}", "# Header\n".repeat(20), mount_needle);
@@ -860,8 +896,9 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let raw_tokens = raw_bytes / 4;
+    let reduction_pct = 100.0 * (1.0 - (total_holix_tokens as f64 / raw_tokens as f64));
     eprintln!(
-        "NIAH_BENCH raw_tokens={raw_tokens} holix_tokens={total_holix_tokens} recall_128={hits_128}/3"
+        "NIAH_BENCH raw_tokens={raw_tokens} discover_tokens={total_discover_tokens} hydrate_tokens={total_hydrate_tokens} holix_tokens={total_holix_tokens} reduction_pct={reduction_pct:.2}% recall_128={hits_128}/3 elapsed_ms={elapsed_ms}"
     );
 
     let _ = std::fs::remove_dir_all(&base);

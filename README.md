@@ -141,21 +141,24 @@ Example output:
 [{"proj_id":42,"uri":"catalog.csv","label":"csv rows:1-2 | sku,supplier,price_usd,lead_days | SKU-9042,ApexForge,1420,14","coord":{"kind":"text_range","start_char":0,"end_char":72}}]
 ```
 
-## NIAH Benchmark (`mcp_e2e`)
+## Needle-in-a-Haystack Benchmark
 
-`niah_benchmark_measures_recall_at_budget_and_self_heal` builds a 3,144-token corpus containing 8 noisy local decoy files alongside planted needles in local `.csv`, local `.eml` (with a base64 PDF attachment), and a mounted `.md` repository (`crm`). It then queries `holix_discover` at `max_token_budget = 128` (`include_mounts: true`) and mutates the mounted file before hydrating the drifted `holix://crm/addendum.md#b:0-10` reference.
+The benchmark measures end-to-end discovery, exact span hydration, and drifted-anchor self-healing across a `168,287`-token corpus built from `40` noisy local Markdown decoys alongside planted needles in local `.csv`, local `.eml` (with a base64 PDF attachment), and a mounted `.md` repository (`crm`). Each query enforces `max_token_budget = 128` with `include_mounts = true`, then hydrates the matched `holix://` span and verifies recovery after prepending `20` lines to the mounted file.
 
-| Metric | Measured Value |
+| Metric | Measured Value (`--release`) |
 | :--- | :--- |
-| Raw corpus tokens | `3144` |
-| `holix` folded tokens (3 queries) | `35` (`98.9%` reduction) |
+| Raw corpus tokens | `168,287` |
+| `holix_discover` tokens (3 queries) | `124` |
+| `holix_hydrate` tokens (3 spans) | `37` |
+| Total `holix` tokens (`discover + hydrate`) | `161` (`99.90%` reduction) |
 | `Recall@128` (local + mounted) | `3 / 3` (`100%`) |
+| Total latency (6 stdio MCP `holix serve` round-trips) | `884 ms` |
 | Drifted-anchor self-heal | Pass (`holix://crm/addendum.md#b:0-10`) |
 
-Reproduce the live benchmark locally:
+Reproduce the live release benchmark locally:
 
 ```bash
-cargo test -p holix-cli --test mcp_e2e niah_benchmark_measures_recall_at_budget_and_self_heal -- --nocapture
+cargo test --release -p holix-cli --test mcp_e2e niah_benchmark_measures_recall_at_budget_and_self_heal -- --nocapture
 ```
 
 ## Verification
