@@ -453,9 +453,72 @@ pub mod sqlite_db {
                  label,
                  uri,
                  tokenize='unicode61'
+             );
+             CREATE TABLE IF NOT EXISTS semantic_edges (
+                 edge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 src_kind INTEGER NOT NULL,
+                 src_id INTEGER NOT NULL,
+                 dst_kind INTEGER NOT NULL,
+                 dst_id INTEGER NOT NULL,
+                 relation TEXT NOT NULL,
+                 weight REAL NOT NULL,
+                 evidence TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_semantic_edges_src ON semantic_edges(src_kind, src_id);
+             CREATE INDEX IF NOT EXISTS idx_semantic_edges_dst ON semantic_edges(dst_kind, dst_id);
+             CREATE TABLE IF NOT EXISTS annotations (
+                 annotation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 target_ref TEXT NOT NULL,
+                 asset_uri TEXT NOT NULL DEFAULT '',
+                 anchor_hash TEXT NOT NULL DEFAULT '',
+                 author TEXT NOT NULL DEFAULT 'agent',
+                 severity TEXT NOT NULL DEFAULT 'info',
+                 body TEXT NOT NULL,
+                 tags_json TEXT NOT NULL DEFAULT '{}',
+                 created_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS annotations_fts USING fts5(
+                 annotation_id UNINDEXED,
+                 target_ref,
+                 body,
+                 tokenize='unicode61'
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS blackboard_fts USING fts5(
+                 entry_id UNINDEXED,
+                 session_id UNINDEXED,
+                 entry_type UNINDEXED,
+                 status UNINDEXED,
+                 summary,
+                 linked_refs,
+                 tokenize='unicode61'
              );",
         )
         .map_err(map_sql)?;
+        let _ = conn.execute(
+            "ALTER TABLE blackboard_entries ADD COLUMN session_id TEXT NOT NULL DEFAULT 'global'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE blackboard_entries ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'fact'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE blackboard_entries ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE blackboard_entries ADD COLUMN linked_refs TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE blackboard_entries ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE blackboard_entries ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let _ = conn.execute(
             "ALTER TABLE projections ADD COLUMN label TEXT NOT NULL DEFAULT ''",
             [],
@@ -1078,10 +1141,339 @@ pub mod sqlite_db {
 
         Ok(hits)
     }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SemanticEdge {
+        pub edge_id: i64,
+        pub src_kind: u8,
+        pub src_id: u64,
+        pub dst_kind: u8,
+        pub dst_id: u64,
+        pub relation: String,
+        pub weight: f64,
+        pub evidence: String,
+        pub created_at: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SemanticBlackboardRecord {
+        pub entry_id: i64,
+        pub session_id: String,
+        pub entry_type: String,
+        pub status: String,
+        pub author: String,
+        pub body: String,
+        pub linked_refs: String,
+        pub version: u64,
+        pub created_at: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AnnotationRecord {
+        pub annotation_id: i64,
+        pub target_ref: String,
+        pub asset_uri: String,
+        pub anchor_hash: String,
+        pub author: String,
+        pub severity: String,
+        pub body: String,
+        pub tags: std::collections::BTreeMap<String, String>,
+        pub created_at: u64,
+    }
+
+    fn now_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_semantic_edge(
+        path: &Path,
+        src_kind: u8,
+        src_id: u64,
+        dst_kind: u8,
+        dst_id: u64,
+        relation: &str,
+        weight: f64,
+        evidence: &str,
+    ) -> Result<i64, PersistError> {
+        let conn = open_configured(path)?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT edge_id FROM semantic_edges WHERE src_kind=?1 AND src_id=?2 AND dst_kind=?3 AND dst_id=?4 AND relation=?5 LIMIT 1",
+                params![src_kind as i64, src_id as i64, dst_kind as i64, dst_id as i64, relation],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(eid) = existing {
+            conn.execute(
+                "UPDATE semantic_edges SET weight=?1, evidence=?2 WHERE edge_id=?3",
+                params![weight, evidence, eid],
+            )
+            .map_err(map_sql)?;
+            return Ok(eid);
+        }
+        let ts = now_epoch_ms() as i64;
+        conn.execute(
+            "INSERT INTO semantic_edges (src_kind, src_id, dst_kind, dst_id, relation, weight, evidence, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![src_kind as i64, src_id as i64, dst_kind as i64, dst_id as i64, relation, weight, evidence, ts],
+        )
+        .map_err(map_sql)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_semantic_edges_for(
+        path: &Path,
+        kind: u8,
+        id: u64,
+        limit: usize,
+    ) -> Result<Vec<SemanticEdge>, PersistError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sql)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT edge_id, src_kind, src_id, dst_kind, dst_id, relation, weight, evidence, created_at
+                 FROM semantic_edges
+                 WHERE (src_kind=?1 AND src_id=?2) OR (dst_kind=?1 AND dst_id=?2)
+                 ORDER BY weight DESC, edge_id ASC
+                 LIMIT ?3",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![kind as i64, id as i64, limit as i64], |r| {
+                Ok(SemanticEdge {
+                    edge_id: r.get(0)?,
+                    src_kind: r.get::<_, i64>(1)? as u8,
+                    src_id: r.get::<_, i64>(2)? as u64,
+                    dst_kind: r.get::<_, i64>(3)? as u8,
+                    dst_id: r.get::<_, i64>(4)? as u64,
+                    relation: r.get(5)?,
+                    weight: r.get(6)?,
+                    evidence: r.get(7)?,
+                    created_at: r.get::<_, i64>(8)? as u64,
+                })
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sql)?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_blackboard_record(
+        path: &Path,
+        session_id: &str,
+        entry_type: &str,
+        author: &str,
+        body: &str,
+        linked_refs: &str,
+    ) -> Result<i64, PersistError> {
+        let mut conn = open_configured(path)?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        let ts = now_epoch_ms() as i64;
+        tx.execute(
+            "INSERT INTO blackboard_entries (author, concept_node_id, asset_id, summary, evidence_csv, session_id, entry_type, status, linked_refs, version, created_at)
+             VALUES (?1, NULL, NULL, ?2, '', ?3, ?4, 'active', ?5, 1, ?6)",
+            params![author, body, session_id, entry_type, linked_refs, ts],
+        )
+        .map_err(map_sql)?;
+        let entry_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO blackboard_fts (entry_id, session_id, entry_type, status, summary, linked_refs) VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
+            params![entry_id, session_id, entry_type, body, linked_refs],
+        )
+        .map_err(map_sql)?;
+        tx.commit().map_err(map_sql)?;
+        Ok(entry_id)
+    }
+
+    pub fn update_blackboard_status(
+        path: &Path,
+        entry_id: i64,
+        new_status: &str,
+    ) -> Result<bool, PersistError> {
+        let mut conn = open_configured(path)?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        let changed = tx
+            .execute(
+                "UPDATE blackboard_entries SET status=?1, version=version+1 WHERE entry_id=?2",
+                params![new_status, entry_id],
+            )
+            .map_err(map_sql)?;
+        if changed > 0 {
+            let _ = tx.execute(
+                "UPDATE blackboard_fts SET status=?1 WHERE entry_id=?2",
+                params![new_status, entry_id],
+            );
+        }
+        tx.commit().map_err(map_sql)?;
+        Ok(changed > 0)
+    }
+
+    pub fn query_blackboard_records(
+        path: &Path,
+        query: &str,
+        status_filter: Option<&str>,
+        session_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SemanticBlackboardRecord>, PersistError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sql)?;
+        let q_lower = query.trim().to_ascii_lowercase();
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_id, session_id, entry_type, status, author, summary, linked_refs, version, created_at
+                 FROM blackboard_entries
+                 ORDER BY entry_id DESC",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SemanticBlackboardRecord {
+                    entry_id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    entry_type: r.get(2)?,
+                    status: r.get(3)?,
+                    author: r.get(4)?,
+                    body: r.get(5)?,
+                    linked_refs: r.get(6)?,
+                    version: r.get::<_, i64>(7)? as u64,
+                    created_at: r.get::<_, i64>(8)? as u64,
+                })
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let rec = r.map_err(map_sql)?;
+            if let Some(st) = status_filter {
+                if rec.status != st {
+                    continue;
+                }
+            }
+            if let Some(sess) = session_filter {
+                if rec.session_id != sess {
+                    continue;
+                }
+            }
+            if !q_lower.is_empty()
+                && !rec.body.to_ascii_lowercase().contains(&q_lower)
+                && !rec.linked_refs.to_ascii_lowercase().contains(&q_lower)
+            {
+                continue;
+            }
+            out.push(rec);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_annotation(
+        path: &Path,
+        target_ref: &str,
+        asset_uri: &str,
+        anchor_hash: &str,
+        author: &str,
+        severity: &str,
+        body: &str,
+        tags: &std::collections::BTreeMap<String, String>,
+    ) -> Result<i64, PersistError> {
+        let mut conn = open_configured(path)?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        let ts = now_epoch_ms() as i64;
+        let tags_json = encode_tags_json(tags);
+        tx.execute(
+            "INSERT INTO annotations (target_ref, asset_uri, anchor_hash, author, severity, body, tags_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![target_ref, asset_uri, anchor_hash, author, severity, body, tags_json, ts],
+        )
+        .map_err(map_sql)?;
+        let aid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO annotations_fts (annotation_id, target_ref, body) VALUES (?1, ?2, ?3)",
+            params![aid, target_ref, body],
+        )
+        .map_err(map_sql)?;
+        tx.commit().map_err(map_sql)?;
+        Ok(aid)
+    }
+
+    pub fn annotations_for_asset_uri(
+        path: &Path,
+        asset_uri: &str,
+        severity_filter: Option<&[&str]>,
+    ) -> Result<Vec<AnnotationRecord>, PersistError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sql)?;
+        let has_table: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='annotations'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_table {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT annotation_id, target_ref, asset_uri, anchor_hash, author, severity, body, tags_json, created_at
+                 FROM annotations
+                 WHERE asset_uri=?1 OR target_ref LIKE ?2
+                 ORDER BY annotation_id DESC",
+            )
+            .map_err(map_sql)?;
+        let like_pat = format!("%/{asset_uri}%");
+        let rows = stmt
+            .query_map(params![asset_uri, like_pat], |r| {
+                let tags_raw: String = r.get(7)?;
+                Ok(AnnotationRecord {
+                    annotation_id: r.get(0)?,
+                    target_ref: r.get(1)?,
+                    asset_uri: r.get(2)?,
+                    anchor_hash: r.get(3)?,
+                    author: r.get(4)?,
+                    severity: r.get(5)?,
+                    body: r.get(6)?,
+                    tags: decode_tags_json(&tags_raw).unwrap_or_default(),
+                    created_at: r.get::<_, i64>(8)? as u64,
+                })
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let rec = r.map_err(map_sql)?;
+            if let Some(allowed) = severity_filter {
+                if !allowed.contains(&rec.severity.as_str()) {
+                    continue;
+                }
+            }
+            out.push(rec);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(feature = "sqlite")]
-pub use sqlite_db::{search_fts, FtsHit};
+pub use sqlite_db::{
+    annotations_for_asset_uri, insert_annotation, insert_blackboard_record,
+    list_semantic_edges_for, query_blackboard_records, search_fts, update_blackboard_status,
+    upsert_semantic_edge, AnnotationRecord, FtsHit, SemanticBlackboardRecord, SemanticEdge,
+};
 
 /// Saves `IndexSnapshot` to `path` (using SQLite when `sqlite` feature is active).
 pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistError> {

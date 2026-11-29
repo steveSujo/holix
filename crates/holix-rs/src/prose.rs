@@ -154,38 +154,45 @@ fn block_tf(sentences: &[&str]) -> HashMap<String, usize> {
 pub fn extract_pinned_entities(text: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for raw in text.split_whitespace() {
-        let tok = raw.trim_matches(|c: char| {
-            matches!(
-                c,
-                ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>'
-            )
-        });
-        if tok.is_empty() || tok.len() > 48 {
-            continue;
-        }
-        let is_currency = tok.starts_with('$')
-            && tok.len() > 1
-            && tok[1..].chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.');
-        let is_date = tok.len() == 10
-            && tok.as_bytes()[4] == b'-'
-            && tok.as_bytes()[7] == b'-'
-            && tok.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
-        let is_prefixed_id = tok.contains('-')
-            && tok.chars().any(|c| c.is_ascii_uppercase())
-            && tok.chars().any(|c| c.is_ascii_digit())
-            && tok
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        let is_version = tok.starts_with('v')
-            && tok.len() >= 4
-            && tok.contains('.')
-            && tok[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
+    for space_tok in text.split_whitespace() {
+        let sub_tokens: Vec<&str> = if !space_tok.starts_with('$') && (space_tok.contains(',') || space_tok.contains(';')) {
+            space_tok.split([',', ';']).collect()
+        } else {
+            vec![space_tok]
+        };
+        for raw in sub_tokens {
+            let tok = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>'
+                )
+            });
+            if tok.is_empty() || tok.len() > 48 {
+                continue;
+            }
+            let is_currency = tok.starts_with('$')
+                && tok.len() > 1
+                && tok[1..].chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.');
+            let is_date = tok.len() == 10
+                && tok.as_bytes()[4] == b'-'
+                && tok.as_bytes()[7] == b'-'
+                && tok.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+            let is_prefixed_id = tok.contains('-')
+                && tok.chars().any(|c| c.is_ascii_uppercase())
+                && tok.chars().any(|c| c.is_ascii_digit())
+                && tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let is_version = tok.starts_with('v')
+                && tok.len() >= 4
+                && tok.contains('.')
+                && tok[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
 
-        if (is_currency || is_date || is_prefixed_id || is_version) && seen.insert(tok.to_string()) {
-            out.push(tok.to_string());
-            if out.len() >= 6 {
-                break;
+            if (is_currency || is_date || is_prefixed_id || is_version) && seen.insert(tok.to_string()) {
+                out.push(tok.to_string());
+                if out.len() >= 6 {
+                    return out;
+                }
             }
         }
     }

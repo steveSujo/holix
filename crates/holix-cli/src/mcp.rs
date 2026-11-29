@@ -776,8 +776,11 @@ pub(crate) fn handle_federated_tool_call(
             let mut intersections = Vec::new();
             let mut concepts = Vec::new();
             let mut blackboard = Vec::new();
+            let mut annotations_out = Vec::new();
+            let mut edges_out = Vec::new();
             let mut skipped_mounts = Vec::new();
             let mut total_tokens: u32 = 0;
+            let expand_hops = args.get("expand_hops").and_then(Value::as_u64).unwrap_or(0);
 
             for alias in aliases {
                 let repo = repo_mut(fed, &alias)?;
@@ -850,8 +853,49 @@ pub(crate) fn handle_federated_tool_call(
                     )
                     .ok_or_else(|| "budget packing failed".to_string())?;
                     total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
+                    let mut seen_ann = std::collections::BTreeSet::new();
                     for p in &bundle.projections {
                         items.push(projection_item_json(repo, p, None));
+                        if let Some((asset, _)) = repo.cache.snap.assets.get(&p.asset_id) {
+                            if let Ok(anns) = holix_rs::persist::annotations_for_asset_uri(
+                                &repo.db_path,
+                                &asset.uri,
+                                Some(&["warn", "override"]),
+                            ) {
+                                for a in anns {
+                                    if seen_ann.insert(a.annotation_id) {
+                                        annotations_out.push(json!({
+                                            "annotation_id": a.annotation_id,
+                                            "target_ref": a.target_ref,
+                                            "severity": a.severity,
+                                            "author": a.author,
+                                            "body": a.body,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                        if expand_hops > 0 {
+                            if let Ok(edges) = holix_rs::persist::list_semantic_edges_for(
+                                &repo.db_path,
+                                0x1,
+                                u64::from(p.id),
+                                8,
+                            ) {
+                                for e in edges {
+                                    edges_out.push(json!({
+                                        "edge_id": e.edge_id,
+                                        "src_kind": e.src_kind,
+                                        "src_id": e.src_id,
+                                        "dst_kind": e.dst_kind,
+                                        "dst_id": e.dst_id,
+                                        "relation": e.relation,
+                                        "weight": e.weight,
+                                        "evidence": e.evidence,
+                                    }));
+                                }
+                            }
+                        }
                     }
                 }
                 intersections.extend(repo.cache.lattice.find_cross_document_intersections(&repo.cache.store));
@@ -872,6 +916,8 @@ pub(crate) fn handle_federated_tool_call(
                 "concepts": concepts,
                 "blackboard": blackboard,
                 "cross_document_intersections": intersections,
+                "annotations": annotations_out,
+                "semantic_edges": edges_out,
             });
             if !skipped_mounts.is_empty() {
                 if let Some(map) = out.as_object_mut() {
@@ -1111,7 +1157,59 @@ pub(crate) fn handle_federated_tool_call(
                 })
                 .unwrap_or_default();
 
+            let target_ref = args.get("target_ref").and_then(Value::as_str);
+            let severity = args
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("info");
+
             cache.ensure_loaded(&db_path)?;
+            let mut annotation_id_out: Option<i64> = None;
+            if let Some(tref) = target_ref {
+                let parsed_uri = crate::uri::parse_uri(tref).ok();
+                let asset_uri = parsed_uri
+                    .as_ref()
+                    .and_then(|u| match &u.target {
+                        crate::uri::UriTarget::AssetPath { rel_path, .. } => {
+                            Some(rel_path.clone())
+                        }
+                        crate::uri::UriTarget::Concept { .. } => None,
+                    })
+                    .unwrap_or_default();
+                let anchor_hash = format!(
+                    "{:016x}",
+                    holix_rs::persist::content_hash_64(tref.as_bytes())
+                );
+                let tags = std::collections::BTreeMap::new();
+                let aid = holix_rs::persist::insert_annotation(
+                    &db_path,
+                    tref,
+                    &asset_uri,
+                    &anchor_hash,
+                    &author,
+                    severity,
+                    &summary,
+                    &tags,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                annotation_id_out = Some(aid);
+                if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
+                    db_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("router.vdb"),
+                ) {
+                    use holix_rs::semantic::{Embedder, FeatureHashEmbedder, SemanticId, SemanticKind, VectorRouter};
+                    if let Ok(vec) = FeatureHashEmbedder.embed(&format!("{tref} {summary}")) {
+                        let _ = router.upsert(
+                            SemanticId::new(SemanticKind::Annotation, aid as u64),
+                            &vec,
+                        );
+                    }
+                }
+                cache.loaded = false;
+                cache.ensure_loaded(&db_path)?;
+            }
             if let Some(cid) = concept_node_id {
                 let rank = args
                     .get("concept_rank")
@@ -1165,6 +1263,7 @@ pub(crate) fn handle_federated_tool_call(
             Ok(json!({
                 "blackboard_len": cache.snap.blackboard.len(),
                 "edges_len": cache.snap.edges.len(),
+                "annotation_id": annotation_id_out,
             }))
         }
         "holix_concepts" => {
@@ -1372,6 +1471,230 @@ pub(crate) fn handle_federated_tool_call(
             }
             Ok(out)
         }
+        "holix_link" => {
+            let db_path = fed.local.db_path.clone();
+            fed.local.cache.ensure_loaded(&db_path)?;
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list");
+            if action == "create" {
+                let src_kind = args.get("src_kind").and_then(Value::as_u64).unwrap_or(1) as u8;
+                let src_id = args
+                    .get("src_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing src_id".to_string())?;
+                let dst_kind = args.get("dst_kind").and_then(Value::as_u64).unwrap_or(1) as u8;
+                let dst_id = args
+                    .get("dst_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing dst_id".to_string())?;
+                let relation = args
+                    .get("relation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("references");
+                let weight = args.get("weight").and_then(Value::as_f64).unwrap_or(1.0);
+                let evidence = args.get("evidence").and_then(Value::as_str).unwrap_or("");
+                let edge_id = holix_rs::persist::upsert_semantic_edge(
+                    &db_path, src_kind, src_id, dst_kind, dst_id, relation, weight, evidence,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                Ok(json!({ "edge_id": edge_id, "relation": relation }))
+            } else if action == "auto_entities" {
+                let mut by_entity: std::collections::BTreeMap<String, Vec<(u64, u32)>> =
+                    std::collections::BTreeMap::new();
+                let mut asset_first_proj: std::collections::BTreeMap<u64, u32> =
+                    std::collections::BTreeMap::new();
+                for proj in fed.local.cache.snap.projections.values() {
+                    asset_first_proj.entry(proj.asset_id).or_insert(proj.id);
+                    for ent in holix_rs::prose::extract_pinned_entities(&proj.label) {
+                        by_entity
+                            .entry(ent)
+                            .or_default()
+                            .push((proj.asset_id, proj.id));
+                    }
+                }
+                let repo_root = db_path
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .unwrap_or_else(|| Path::new("."));
+                for (asset_id, pid) in asset_first_proj {
+                    if let Some((asset, _)) = fed.local.cache.snap.assets.get(&asset_id) {
+                        if !asset.immutable {
+                            let uri_path = Path::new(&asset.uri);
+                            let path = if uri_path.is_absolute() {
+                                uri_path.to_path_buf()
+                            } else {
+                                repo_root.join(uri_path)
+                            };
+                            if let Ok(bytes) = std::fs::read(path) {
+                                let sample = &bytes[..bytes.len().min(16_384)];
+                                let text = String::from_utf8_lossy(sample);
+                                for ent in holix_rs::prose::extract_pinned_entities(&text) {
+                                    let entry = by_entity.entry(ent).or_default();
+                                    if !entry.iter().any(|(a, _)| *a == asset_id) {
+                                        entry.push((asset_id, pid));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut created = 0usize;
+                for (ent, refs) in by_entity {
+                    if refs.len() < 2 {
+                        continue;
+                    }
+                    let (a0, p0) = refs[0];
+                    for &(ai, pi) in refs.iter().skip(1) {
+                        if ai != a0
+                            && holix_rs::persist::upsert_semantic_edge(
+                                &db_path,
+                                0x1,
+                                u64::from(p0),
+                                0x1,
+                                u64::from(pi),
+                                "same_entity",
+                                1.0,
+                                &ent,
+                            )
+                            .is_ok()
+                        {
+                            created += 1;
+                        }
+                    }
+                }
+                Ok(json!({ "linked_edges": created }))
+            } else {
+                let kind = args.get("kind").and_then(Value::as_u64).unwrap_or(1) as u8;
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing id for holix_link list".to_string())?;
+                let edges = holix_rs::persist::list_semantic_edges_for(&db_path, kind, id, 32)
+                    .map_err(|e| format!("{e:?}"))?;
+                let out: Vec<Value> = edges
+                    .into_iter()
+                    .map(|e| {
+                        json!({
+                            "edge_id": e.edge_id,
+                            "src_kind": e.src_kind,
+                            "src_id": e.src_id,
+                            "dst_kind": e.dst_kind,
+                            "dst_id": e.dst_id,
+                            "relation": e.relation,
+                            "weight": e.weight,
+                            "evidence": e.evidence,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "edges": out }))
+            }
+        }
+        "holix_blackboard" => {
+            let db_path = fed.local.db_path.clone();
+            fed.local.cache.ensure_loaded(&db_path)?;
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("query");
+            match action {
+                "write" => {
+                    let session_id = args
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("global");
+                    let entry_type = args
+                        .get("entry_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("fact");
+                    let author = args
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .unwrap_or("agent");
+                    let body = args
+                        .get("body")
+                        .or_else(|| args.get("summary"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "missing body".to_string())?;
+                    let linked_refs = args
+                        .get("linked_refs")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let entry_id = holix_rs::persist::insert_blackboard_record(
+                        &db_path,
+                        session_id,
+                        entry_type,
+                        author,
+                        body,
+                        linked_refs,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
+                        db_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("router.vdb"),
+                    ) {
+                        use holix_rs::semantic::{
+                            Embedder, FeatureHashEmbedder, SemanticId, SemanticKind, VectorRouter,
+                        };
+                        if let Ok(vec) = FeatureHashEmbedder.embed(body) {
+                            let _ = router.upsert(
+                                SemanticId::new(SemanticKind::Blackboard, entry_id as u64),
+                                &vec,
+                            );
+                        }
+                    }
+                    Ok(json!({ "entry_id": entry_id, "status": "active" }))
+                }
+                "resolve" | "supersede" => {
+                    let entry_id = args
+                        .get("entry_id")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| "missing entry_id".to_string())?;
+                    let new_status = if action == "resolve" {
+                        "resolved"
+                    } else {
+                        "superseded"
+                    };
+                    let updated =
+                        holix_rs::persist::update_blackboard_status(&db_path, entry_id, new_status)
+                            .map_err(|e| format!("{e:?}"))?;
+                    Ok(json!({ "entry_id": entry_id, "updated": updated, "status": new_status }))
+                }
+                _ => {
+                    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                    let status = args.get("status").and_then(Value::as_str);
+                    let session_id = args.get("session_id").and_then(Value::as_str);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(20);
+                    let recs = holix_rs::persist::query_blackboard_records(
+                        &db_path, query, status, session_id, limit,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    let entries: Vec<Value> = recs
+                        .into_iter()
+                        .map(|r| {
+                            json!({
+                                "entry_id": r.entry_id,
+                                "session_id": r.session_id,
+                                "entry_type": r.entry_type,
+                                "status": r.status,
+                                "author": r.author,
+                                "body": r.body,
+                                "linked_refs": r.linked_refs,
+                                "version": r.version,
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "entries": entries }))
+                }
+            }
+        }
         "holix_report" => {
             let target = args
                 .get("target")
@@ -1490,7 +1813,8 @@ fn tools_list_json() -> Value {
                         "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "include_mounts": { "type": "boolean", "description": "When true, search 'local' and all mounted repositories within max_token_budget" },
                         "ref": { "type": "string", "description": "Optional holix:// URI reference to route and filter" },
-                        "tags": { "type": "object", "description": "Optional key-value asset tag filter (e.g. {\"customer_id\": \"cust-77\"})" }
+                        "tags": { "type": "object", "description": "Optional key-value asset tag filter (e.g. {\"customer_id\": \"cust-77\"})" },
+                        "expand_hops": { "type": "integer", "minimum": 0, "maximum": 1, "description": "Optional 1-hop semantic_edges expansion (0 or 1)" }
                     },
                     "required": []
                 }
@@ -1540,6 +1864,8 @@ fn tools_list_json() -> Value {
                         "concept_rank": { "type": "integer", "minimum": 1, "description": "ConceptNode rank for acyclic ordering" },
                         "concept_label": { "type": "string", "description": "ConceptNode label" },
                         "concept_gist": { "type": "string", "description": "ConceptNode gist (defaults to summary)" },
+                        "target_ref": { "type": "string", "description": "Optional holix:// anchor to pin this annotation against" },
+                        "severity": { "type": "string", "enum": ["info", "warn", "override"], "description": "Annotation severity (default info)" },
                         "evidence_proj_ids": {
                             "type": "array",
                             "items": { "type": "integer", "minimum": 1 },
@@ -1562,6 +1888,46 @@ fn tools_list_json() -> Value {
                         "include_mounts": { "type": "boolean", "description": "When true, inspect 'local' and all mounted repositories" },
                         "ref": { "type": "string", "description": "Optional holix://<repo>/@concept/<label> or file URI filter" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum concepts/notes to return (default 20)" }
+                    },
+                    "required": []
+                }
+            },
+            {
+                "name": "holix_link",
+                "description": "Create, auto-link by shared entities, or inspect typed cross-document semantic_edges",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "create", "auto_entities"], "description": "Link action (default list)" },
+                        "src_kind": { "type": "integer", "description": "Source kind tag (default 1)" },
+                        "src_id": { "type": "integer", "description": "Source object ID" },
+                        "dst_kind": { "type": "integer", "description": "Destination kind tag (default 1)" },
+                        "dst_id": { "type": "integer", "description": "Destination object ID" },
+                        "relation": { "type": "string", "description": "Edge relation (references, same_entity, contradicts, supersedes, implements, similar_to)" },
+                        "weight": { "type": "number", "description": "Edge weight (default 1.0)" },
+                        "evidence": { "type": "string", "description": "Short rationale or matched entity token" },
+                        "kind": { "type": "integer", "description": "Kind filter for list" },
+                        "id": { "type": "integer", "description": "Object ID for list" }
+                    },
+                    "required": []
+                }
+            },
+            {
+                "name": "holix_blackboard",
+                "description": "Write, resolve, supersede, or query durable semantic blackboard entries",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["query", "write", "resolve", "supersede"], "description": "Blackboard action (default query)" },
+                        "session_id": { "type": "string", "description": "Session identifier (default global)" },
+                        "entry_type": { "type": "string", "enum": ["hypothesis", "decision", "fact", "blocker", "playbook"], "description": "Entry type (default fact)" },
+                        "author": { "type": "string", "description": "Author identifier (default agent)" },
+                        "body": { "type": "string", "description": "Blackboard entry body" },
+                        "linked_refs": { "type": "string", "description": "Comma-separated holix:// references" },
+                        "entry_id": { "type": "integer", "description": "Entry ID for resolve/supersede" },
+                        "query": { "type": "string", "description": "Substring filter for query" },
+                        "status": { "type": "string", "enum": ["active", "resolved", "superseded"], "description": "Status filter for query" },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Maximum entries to return (default 20)" }
                     },
                     "required": []
                 }

@@ -17,7 +17,7 @@ hayro-raster = ["dep:hayro"]
 cactus-ffi = ["dep:memmap2"]
 
 [dependencies]
-holix-core-verified = { version = "1.1.0", path = "../holix-core-verified" }
+holix-core-verified = { version = "1.2.0", path = "../holix-core-verified" }
 hayro = { version = "0.9", optional = true }
 memmap2 = { version = "0.9", optional = true }
 

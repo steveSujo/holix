@@ -59,7 +59,7 @@ fn e2e_mcp_stdio_ingest_discover_unfold_hydrate_annotate() {
 
     let list: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "missing inputSchema on {tool}");
         assert!(tool["inputSchema"]["properties"].is_object());
@@ -900,6 +900,123 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     eprintln!(
         "NIAH_BENCH raw_tokens={raw_tokens} discover_tokens={total_discover_tokens} hydrate_tokens={total_hydrate_tokens} holix_tokens={total_holix_tokens} reduction_pct={reduction_pct:.2}% recall_128={hits_128}/3 elapsed_ms={elapsed_ms}"
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn semantic_memory_link_blackboard_and_annotations_roundtrip() {
+    let base = std::env::temp_dir().join(format!("holix_m15_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+
+    std::fs::write(
+        base.join("rfq_notes.txt"),
+        "Procurement settled RFQ-2026-041 for SKU-9042 at $1420 per unit.\n\nDelivery terms require ISO certificates.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("catalog.csv"),
+        "sku,supplier,price_usd\nSKU-9042,ApexForge,1420\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_holix");
+    assert!(Command::new(bin)
+        .args(["ingest", "."])
+        .current_dir(&base)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin)
+        .arg("reindex")
+        .current_dir(&base)
+        .status()
+        .unwrap()
+        .success());
+
+    let reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "holix_link", "arguments": { "action": "auto_entities" } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "holix_blackboard",
+                "arguments": {
+                    "action": "write",
+                    "session_id": "s1",
+                    "entry_type": "decision",
+                    "body": "Use ApexForge for SKU-9042",
+                    "linked_refs": "holix://local/catalog.csv#b:0-50"
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "holix_annotate",
+                "arguments": {
+                    "target_ref": "holix://local/catalog.csv#b:0-50",
+                    "severity": "warn",
+                    "summary": "Verify customs tariff before ordering"
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "holix_discover",
+                "arguments": { "query": "SKU-9042", "max_token_budget": 256, "expand_hops": 1 }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "holix_blackboard", "arguments": { "action": "query", "status": "active", "query": "ApexForge" } }
+        }),
+    ];
+
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for r in &reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 5);
+
+    let parse_payload = |idx: usize| -> Value {
+        let resp: Value = serde_json::from_str(lines[idx]).unwrap();
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let link_res = parse_payload(0);
+    assert!(link_res["linked_edges"].as_u64().unwrap() >= 1);
+
+    let bb_write = parse_payload(1);
+    assert_eq!(bb_write["status"], "active");
+
+    let ann_res = parse_payload(2);
+    assert!(ann_res["annotation_id"].as_i64().is_some());
+
+    let disc = parse_payload(3);
+    assert!(!disc["annotations"].as_array().unwrap().is_empty());
+    assert!(!disc["semantic_edges"].as_array().unwrap().is_empty());
+
+    let bb_query = parse_payload(4);
+    assert_eq!(bb_query["entries"].as_array().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&base);
 }
