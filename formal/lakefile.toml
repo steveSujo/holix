@@ -1,10 +1,10 @@
 name = "HolixSpec"
-version = "0.8.0"
+version = "1.0.0"
 defaultTargets = ["HolixSpec", "HolixCoreVerified", "HolixProofs"]
 
 [[require]]
 name = "aeneas"
-path = "/home/stevesp/aeneas/backends/lean"
+path = "../.aeneas-lean"
 
 [[lean_lib]]
 name = "HolixSpec"

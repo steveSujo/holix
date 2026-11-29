@@ -1,11 +1,18 @@
 # Build & formal caches
 /target/
 /.holix/
+/.singular/
+/.aeneas-lean
+/.aeneas-lean/
+formal/.lake
 formal/.lake/
+formal/lake-manifest.json
 formal/HolixGenerated/
 **/*.llbc
 
-# Gitignored rough docs (epic-skeleton / read-manifest)
+# Gitignored rough docs & local reports (epic-skeleton / read-manifest)
+.agents/
+reports/
 AGENTS.md
 ROADMAP.md
 CORE_ARCHITECTURE.md

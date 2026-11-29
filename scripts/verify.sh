@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/home/stevesp/aeneas/bin:/home/stevesp/aeneas/charon/bin:$PATH"
+AENEAS_ROOT="${AENEAS_ROOT:-$HOME/aeneas}"
+export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$AENEAS_ROOT/bin:$AENEAS_ROOT/charon/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/holix-target}"
 export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-2}"
 
@@ -20,7 +21,8 @@ trap cleanup EXIT
 
 check_toolchain_parity() {
   echo "[Pre-flight] Checking Lean toolchain parity..."
-  diff -q "$REPO_ROOT/formal/lean-toolchain" /home/stevesp/aeneas/backends/lean/lean-toolchain
+  ln -sfn "$AENEAS_ROOT/backends/lean" "$REPO_ROOT/.aeneas-lean"
+  diff -q "$REPO_ROOT/formal/lean-toolchain" "$AENEAS_ROOT/backends/lean/lean-toolchain"
 }
 
 run_rust() {
@@ -56,6 +58,7 @@ sync_if_changed() {
 }
 
 run_aeneas() {
+  ln -sfn "$AENEAS_ROOT/backends/lean" "$REPO_ROOT/.aeneas-lean"
   echo "[Charon] Extracting LLBC for holix-core-verified..."
   (cd "$REPO_ROOT/crates/holix-core-verified" && charon cargo --preset=aeneas)
 
