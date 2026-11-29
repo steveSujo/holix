@@ -1,9 +1,9 @@
-use singular_core_verified::codec::{apply_residual_patch, ResidualOp};
-use singular_core_verified::coords::{Coordinate, Modality};
-use singular_core_verified::tokens::TokenKind;
-use singular_pdf_rs::parser::{PageRasterizer, PdfAccessError};
-use singular_pdf_rs::ocr_pipeline::{MirageOcrBackend, NeedleBackend};
-use singular_pdf_rs::SingularPdfEngine;
+use holix_core_verified::codec::{apply_residual_patch, ResidualOp};
+use holix_core_verified::coords::{Coordinate, Modality};
+use holix_core_verified::tokens::TokenKind;
+use holix_pdf_rs::parser::{PageRasterizer, PdfAccessError};
+use holix_pdf_rs::ocr_pipeline::{MirageOcrBackend, NeedleBackend};
+use holix_pdf_rs::HolixPdfEngine;
 
 use crate::store::{AssetRecord, FoldedProjection, IndexStore, StoreError};
 
@@ -127,11 +127,11 @@ pub fn ingest_markdown_or_code(
     Ok(ids)
 }
 
-/// Ingests a PDF payload through `SingularPdfEngine` into `store`, preserving Layer 1 fail-closed bounds.
+/// Ingests a PDF payload through `HolixPdfEngine` into `store`, preserving Layer 1 fail-closed bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_pdf<R, O, N>(
     store: &mut IndexStore,
-    engine: &SingularPdfEngine<R, O, N>,
+    engine: &HolixPdfEngine<R, O, N>,
     asset_id: u64,
     uri: String,
     extractor_id: u32,
@@ -426,15 +426,15 @@ fn verify_ingest_patch_no_panic() {
 mod tests {
     use super::{ingest_markdown_or_code, ingest_pdf, patch_perceptual_buffer};
     use crate::store::IndexStore;
-    use singular_core_verified::codec::ResidualOp;
-    use singular_core_verified::coords::Modality;
-    use singular_core_verified::pdf::needle_budget::WindowSlice;
-    use singular_core_verified::pdf::oracle_gate::OracleGateConfig;
-    use singular_core_verified::pdf::tile_geom::{MirageBBox, PageDims, TileRect};
-    use singular_core_verified::tokens::TokenKind;
-    use singular_pdf_rs::ocr_pipeline::{MirageOcrBackend, MirageOcrResult, NeedleBackend};
-    use singular_pdf_rs::parser::{PageRasterizer, PdfAccessError, RasterPage};
-    use singular_pdf_rs::{PdfEngineConfig, SingularPdfEngine};
+    use holix_core_verified::codec::ResidualOp;
+    use holix_core_verified::coords::Modality;
+    use holix_core_verified::pdf::needle_budget::WindowSlice;
+    use holix_core_verified::pdf::oracle_gate::OracleGateConfig;
+    use holix_core_verified::pdf::tile_geom::{MirageBBox, PageDims, TileRect};
+    use holix_core_verified::tokens::TokenKind;
+    use holix_pdf_rs::ocr_pipeline::{MirageOcrBackend, MirageOcrResult, NeedleBackend};
+    use holix_pdf_rs::parser::{PageRasterizer, PdfAccessError, RasterPage};
+    use holix_pdf_rs::{PdfEngineConfig, HolixPdfEngine};
 
     struct TestRasterizer;
     impl PageRasterizer for TestRasterizer {
@@ -505,7 +505,7 @@ mod tests {
         .unwrap();
         assert_eq!(md_ids.len(), 2);
 
-        let engine = SingularPdfEngine {
+        let engine = HolixPdfEngine {
             config: PdfEngineConfig {
                 tile_size: 4,
                 overlap: 0,

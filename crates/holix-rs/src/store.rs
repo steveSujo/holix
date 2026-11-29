@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use singular_core_verified::coords::{validate_coordinate, Coordinate, Modality};
-use singular_core_verified::retrieval::CandidateCore;
-use singular_core_verified::tokens::{projection_is_only_opaque, unfold_token_count, TokenKind};
+use holix_core_verified::coords::{validate_coordinate, Coordinate, Modality};
+use holix_core_verified::retrieval::CandidateCore;
+use holix_core_verified::tokens::{projection_is_only_opaque, unfold_token_count, TokenKind};
 
 /// Errors emitted by the index-only asset and projection store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,8 +187,8 @@ fn verify_store_coord_and_unfold_no_panic() {
 #[cfg(test)]
 mod tests {
     use super::{AssetRecord, FoldedProjection, IndexStore, StoreError};
-    use singular_core_verified::coords::{Coordinate, Modality};
-    use singular_core_verified::tokens::TokenKind;
+    use holix_core_verified::coords::{Coordinate, Modality};
+    use holix_core_verified::tokens::TokenKind;
 
     #[test]
     fn validates_coordinates_and_unfolds_folded_tokens() {

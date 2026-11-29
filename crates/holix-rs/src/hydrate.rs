@@ -1,8 +1,8 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use singular_core_verified::coords::{validate_coordinate, Coordinate};
-use singular_core_verified::retrieval::allow_raw_hydration;
+use holix_core_verified::coords::{validate_coordinate, Coordinate};
+use holix_core_verified::retrieval::allow_raw_hydration;
 
 use crate::persist::StreamingHash64;
 use crate::store::IndexStore;
@@ -154,13 +154,13 @@ mod tests {
     use super::{hydrate_projection, HydrateError, DEFAULT_MAX_HYDRATE_BYTES};
     use crate::persist::content_hash_64;
     use crate::store::{AssetRecord, FoldedProjection, IndexStore};
-    use singular_core_verified::coords::{Coordinate, Modality};
-    use singular_core_verified::tokens::TokenKind;
+    use holix_core_verified::coords::{Coordinate, Modality};
+    use holix_core_verified::tokens::TokenKind;
 
     #[test]
     fn rejects_discovery_mode_stale_file_and_oversized_span() {
-        let tmp = std::env::temp_dir().join("singular_m7_hydrate_test.txt");
-        let payload = b"hello singular world";
+        let tmp = std::env::temp_dir().join("holix_m7_hydrate_test.txt");
+        let payload = b"hello holix world";
         std::fs::write(&tmp, payload).unwrap();
         let hash = content_hash_64(payload);
 
@@ -182,7 +182,7 @@ mod tests {
                 extractor_id: 1,
                 coord: Coordinate::TextRange {
                     start_char: 6,
-                    end_char: 14,
+                    end_char: 11,
                 },
                 layer_tokens: vec![2],
                 kinds: vec![TokenKind::Semantic],
@@ -200,11 +200,11 @@ mod tests {
         );
         assert_eq!(
             hydrate_projection(&store, 1, false, DEFAULT_MAX_HYDRATE_BYTES, Some(hash)),
-            Ok(b"singular".to_vec())
+            Ok(b"holix".to_vec())
         );
 
         // Same-length in-place edit caught by content hash.
-        std::fs::write(&tmp, b"hello XXXXXXXX world").unwrap();
+        std::fs::write(&tmp, b"hello XXXXX world").unwrap();
         assert_eq!(
             hydrate_projection(&store, 1, false, DEFAULT_MAX_HYDRATE_BYTES, Some(hash)),
             Err(HydrateError::StaleContentHash)

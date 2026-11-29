@@ -1,4 +1,4 @@
-use singular_core_verified::retrieval::{
+use holix_core_verified::retrieval::{
     allow_raw_hydration, pack_within_budget, PackSummary, RetrievalQueryCore,
 };
 
@@ -104,8 +104,8 @@ impl Blackboard {
 #[kani::proof]
 #[kani::unwind(5)]
 fn verify_blackboard_budget_no_panic() {
-    use singular_core_verified::coords::{Coordinate, Modality};
-    use singular_core_verified::retrieval::{CandidateCore, MetadataFilterCore};
+    use holix_core_verified::coords::{Coordinate, Modality};
+    use holix_core_verified::retrieval::{CandidateCore, MetadataFilterCore};
 
     let c0 = CandidateCore {
         asset_id: kani::any(),
@@ -154,9 +154,9 @@ fn verify_blackboard_budget_no_panic() {
 mod tests {
     use super::{retrieve_context, Blackboard, BlackboardEntry};
     use crate::store::{AssetRecord, FoldedProjection, IndexStore};
-    use singular_core_verified::coords::{Coordinate, Modality};
-    use singular_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
-    use singular_core_verified::tokens::TokenKind;
+    use holix_core_verified::coords::{Coordinate, Modality};
+    use holix_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
+    use holix_core_verified::tokens::TokenKind;
 
     #[test]
     fn packs_budgeted_context_and_blocks_discovery_hydration() {

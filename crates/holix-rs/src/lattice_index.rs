@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use singular_core_verified::lattice::{
+use holix_core_verified::lattice::{
     is_cross_document_intersection, validate_upward_edge, EdgeRole, NodeRefCore,
 };
 
@@ -141,9 +141,9 @@ fn verify_lattice_edge_no_panic() {
 mod tests {
     use super::{ConceptLatticeIndex, ConceptNode, LatticeError};
     use crate::store::{AssetRecord, FoldedProjection, IndexStore};
-    use singular_core_verified::coords::{Coordinate, Modality};
-    use singular_core_verified::lattice::{EdgeRole, NodeRefCore};
-    use singular_core_verified::tokens::TokenKind;
+    use holix_core_verified::coords::{Coordinate, Modality};
+    use holix_core_verified::lattice::{EdgeRole, NodeRefCore};
+    use holix_core_verified::tokens::TokenKind;
 
     #[test]
     fn enforces_acyclic_rank_and_detects_cross_doc_intersection() {

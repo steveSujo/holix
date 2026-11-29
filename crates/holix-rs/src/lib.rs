@@ -5,8 +5,8 @@ pub mod lattice_index;
 pub mod persist;
 pub mod store;
 
-use singular_core_verified::checked_span_end;
-use singular_core_verified::retrieval::RetrievalQueryCore;
+use holix_core_verified::checked_span_end;
+use holix_core_verified::retrieval::RetrievalQueryCore;
 
 use crate::blackboard::{retrieve_context, Blackboard, RetrievalBundle};
 use crate::lattice_index::ConceptLatticeIndex;
@@ -14,15 +14,15 @@ use crate::store::IndexStore;
 
 /// Unified Layer 2 index runtime combining the asset store, concept lattice, and discovery blackboard.
 #[derive(Debug, Default)]
-pub struct SingularRuntime {
+pub struct HolixRuntime {
     pub store: IndexStore,
     pub lattice: ConceptLatticeIndex,
     pub blackboard: Blackboard,
     next_proj_id: u32,
 }
 
-impl SingularRuntime {
-    /// Creates an empty `SingularRuntime` starting projection IDs at `1`.
+impl HolixRuntime {
+    /// Creates an empty `HolixRuntime` starting projection IDs at `1`.
     pub fn new() -> Self {
         Self {
             store: IndexStore::new(),
@@ -62,13 +62,13 @@ fn verify_runtime_span_no_panic() {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_runtime_span, SingularRuntime};
+    use super::{validate_runtime_span, HolixRuntime};
     use crate::blackboard::BlackboardEntry;
     use crate::ingest::ingest_markdown_or_code;
     use crate::lattice_index::ConceptNode;
-    use singular_core_verified::coords::Modality;
-    use singular_core_verified::lattice::{EdgeRole, NodeRefCore};
-    use singular_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
+    use holix_core_verified::coords::Modality;
+    use holix_core_verified::lattice::{EdgeRole, NodeRefCore};
+    use holix_core_verified::retrieval::{MetadataFilterCore, RetrievalQueryCore};
 
     #[test]
     fn smoke_validate_runtime_span() {
@@ -78,7 +78,7 @@ mod tests {
 
     #[test]
     fn runs_end_to_end_index_ingest_lattice_and_blackboard_query() {
-        let mut rt = SingularRuntime::new();
+        let mut rt = HolixRuntime::new();
         let mut next_id = *rt.next_proj_id_mut();
         let md_ids = ingest_markdown_or_code(
             &mut rt.store,

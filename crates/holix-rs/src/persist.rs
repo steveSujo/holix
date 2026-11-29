@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use singular_core_verified::coords::{BoundingBox, Coordinate, Modality};
-use singular_core_verified::lattice::{EdgeRole, NodeRefCore};
-use singular_core_verified::tokens::TokenKind;
+use holix_core_verified::coords::{BoundingBox, Coordinate, Modality};
+use holix_core_verified::lattice::{EdgeRole, NodeRefCore};
+use holix_core_verified::tokens::TokenKind;
 
 use crate::blackboard::{Blackboard, BlackboardEntry};
 use crate::lattice_index::{ConceptLatticeIndex, ConceptNode};
@@ -268,7 +268,7 @@ pub mod sqlite_db {
     use std::path::Path;
 
     use rusqlite::{params, Connection};
-    use singular_core_verified::lattice::NodeRefCore;
+    use holix_core_verified::lattice::NodeRefCore;
 
     use super::{
         decode_coord, decode_kinds, encode_coord, encode_kinds, modality_to_str, role_to_str,
@@ -356,7 +356,7 @@ pub mod sqlite_db {
         Ok(conn)
     }
 
-    /// Persists an `IndexSnapshot` atomically into `.singular/index.db` without storing raw file bytes.
+    /// Persists an `IndexSnapshot` atomically into `.holix/index.db` without storing raw file bytes.
     pub fn save_sqlite(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistError> {
         let mut conn = open_configured(path)?;
         let tx = conn.transaction().map_err(map_sql)?;
@@ -465,13 +465,13 @@ pub mod sqlite_db {
         Ok(())
     }
 
-    /// Loads an `IndexSnapshot` from `.singular/index.db` in deterministic `BTreeMap` order.
+    /// Loads an `IndexSnapshot` from `.holix/index.db` in deterministic `BTreeMap` order.
     pub fn load_sqlite(path: &Path) -> Result<IndexSnapshot, PersistError> {
         let conn = open_configured(path)?;
         read_snapshot_from_conn(&conn)
     }
 
-    /// Opens an existing `.singular/index.db` read-only with `busy_timeout` and returns an empty snapshot if uninitialized.
+    /// Opens an existing `.holix/index.db` read-only with `busy_timeout` and returns an empty snapshot if uninitialized.
     pub fn load_sqlite_readonly(path: &Path) -> Result<IndexSnapshot, PersistError> {
         let meta = std::fs::metadata(path).map_err(|e| PersistError::Io(e.to_string()))?;
         if meta.len() == 0 {
@@ -912,8 +912,8 @@ fn load_text_snapshot(path: &Path) -> Result<IndexSnapshot, PersistError> {
 mod tests {
     use super::{content_hash_64, load_snapshot, save_snapshot, IndexSnapshot};
     use crate::store::{AssetRecord, FoldedProjection};
-    use singular_core_verified::coords::{Coordinate, Modality};
-    use singular_core_verified::tokens::TokenKind;
+    use holix_core_verified::coords::{Coordinate, Modality};
+    use holix_core_verified::tokens::TokenKind;
 
     #[test]
     fn round_trips_snapshot_and_skips_unchanged_hash() {
@@ -952,7 +952,7 @@ mod tests {
         assert!(snap.is_unchanged(1, hash));
         assert!(!snap.is_unchanged(1, hash ^ 1));
 
-        let tmp = std::env::temp_dir().join("singular_m7_persist_test.db");
+        let tmp = std::env::temp_dir().join("holix_m7_persist_test.db");
         let _ = std::fs::remove_file(&tmp);
         save_snapshot(&tmp, &snap).unwrap();
         let loaded = load_snapshot(&tmp).unwrap();
