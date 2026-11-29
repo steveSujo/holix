@@ -1,6 +1,6 @@
 use crate::coords::{validate_coordinate, Coordinate, Modality};
 
-/// Metadata filter matching `SingularSpec.MetadataFilter`.
+/// Metadata filter matching `HolixSpec.MetadataFilter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataFilterCore {
     pub required_asset_id: Option<u64>,
@@ -19,7 +19,7 @@ pub struct CandidateCore {
     pub token_count: u32,
 }
 
-/// Retrieval query parameters matching `SingularSpec.RetrievalQuery`.
+/// Retrieval query parameters matching `HolixSpec.RetrievalQuery`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetrievalQueryCore {
     pub filter: MetadataFilterCore,

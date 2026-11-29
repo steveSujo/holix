@@ -5,7 +5,7 @@ pub enum TokenKind {
     OpaqueTransport,
 }
 
-/// Token metadata descriptor matching `SingularSpec.Token`.
+/// Token metadata descriptor matching `HolixSpec.Token`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenMeta {
     pub id: u32,

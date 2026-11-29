@@ -1,5 +1,5 @@
-use singular_core_verified::coords::Coordinate;
-use singular_core_verified::pdf::tile_geom::{
+use holix_core_verified::coords::Coordinate;
+use holix_core_verified::pdf::tile_geom::{
     checked_rgb_len, compute_tile_grid, map_tile_bbox, MirageBBox, PageDims, TileRect,
 };
 
@@ -117,8 +117,8 @@ fn verify_tiler_bounds_no_panic() {
 mod tests {
     use super::{extract_tile_rgb, map_ocr_box, plan_page_tiles};
     use crate::parser::RasterPage;
-    use singular_core_verified::coords::{BoundingBox, Coordinate};
-    use singular_core_verified::pdf::tile_geom::{MirageBBox, PageDims, TileRect};
+    use holix_core_verified::coords::{BoundingBox, Coordinate};
+    use holix_core_verified::pdf::tile_geom::{MirageBBox, PageDims, TileRect};
 
     #[test]
     fn extracts_tile_rgb_and_maps_mirage_bbox() {

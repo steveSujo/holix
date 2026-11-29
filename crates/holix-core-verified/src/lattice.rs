@@ -1,4 +1,4 @@
-/// Semantic relation role matching `SingularSpec.EdgeRole`.
+/// Semantic relation role matching `HolixSpec.EdgeRole`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeRole {
     Defines,
@@ -7,14 +7,14 @@ pub enum EdgeRole {
     Evidences,
 }
 
-/// Source reference matching `SingularSpec.NodeRef`.
+/// Source reference matching `HolixSpec.NodeRef`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeRefCore {
     Projection { proj_id: u32, is_only_opaque: bool },
     Concept { node_id: u32, rank: u32 },
 }
 
-/// Upward edge descriptor matching `SingularSpec.UpwardEdge`.
+/// Upward edge descriptor matching `HolixSpec.UpwardEdge`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpwardEdgeCore {
     pub source: NodeRefCore,

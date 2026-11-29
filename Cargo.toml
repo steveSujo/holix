@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/singular-core-verified",
-    "crates/singular-pdf-rs",
-    "crates/singular-rs",
-    "crates/singular-cli",
+    "crates/holix-core-verified",
+    "crates/holix-pdf-rs",
+    "crates/holix-rs",
+    "crates/holix-cli",
 ]
 
 [workspace.package]
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

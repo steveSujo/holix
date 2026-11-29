@@ -1,9 +1,9 @@
-use singular_core_verified::pdf::needle_budget::{pack_needle_window, WindowSlice};
-use singular_core_verified::pdf::oracle_gate::{
+use holix_core_verified::pdf::needle_budget::{pack_needle_window, WindowSlice};
+use holix_core_verified::pdf::oracle_gate::{
     admit_extraction, OracleGateConfig, OracleSignals,
 };
-use singular_core_verified::pdf::tile_geom::{MirageBBox, TileRect};
-use singular_core_verified::tokens::TokenKind;
+use holix_core_verified::pdf::tile_geom::{MirageBBox, TileRect};
+use holix_core_verified::tokens::TokenKind;
 
 use crate::parser::PdfAccessError;
 
@@ -150,7 +150,7 @@ impl NeedleBackend for CactusIpcBackend {
 #[kani::proof]
 #[kani::unwind(6)]
 fn verify_ocr_pipeline_no_panic() {
-    use singular_core_verified::pdf::needle_budget::NEEDLE_MAX_WINDOW;
+    use holix_core_verified::pdf::needle_budget::NEEDLE_MAX_WINDOW;
     let lines: [u32; 4] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= lines.len());
@@ -188,9 +188,9 @@ fn verify_ocr_pipeline_no_panic() {
 #[cfg(test)]
 mod tests {
     use super::{classify_region, pack_all_windows};
-    use singular_core_verified::pdf::needle_budget::NEEDLE_MAX_WINDOW;
-    use singular_core_verified::pdf::oracle_gate::{OracleGateConfig, OracleSignals};
-    use singular_core_verified::tokens::TokenKind;
+    use holix_core_verified::pdf::needle_budget::NEEDLE_MAX_WINDOW;
+    use holix_core_verified::pdf::oracle_gate::{OracleGateConfig, OracleSignals};
+    use holix_core_verified::tokens::TokenKind;
 
     #[test]
     fn packs_needle_windows_and_enforces_oracle_gate() {
@@ -239,9 +239,9 @@ mod tests {
     #[test]
     fn cactus_ipc_mmap_round_trips_oracle_signals() {
         use super::{CactusIpcBackend, MirageOcrBackend, NeedleBackend};
-        use singular_core_verified::pdf::needle_budget::WindowSlice;
-        use singular_core_verified::pdf::tile_geom::TileRect;
-        let tmp = std::env::temp_dir().join("singular_m7_cactus_ipc.bin");
+        use holix_core_verified::pdf::needle_budget::WindowSlice;
+        use holix_core_verified::pdf::tile_geom::TileRect;
+        let tmp = std::env::temp_dir().join("holix_m7_cactus_ipc.bin");
         CactusIpcBackend::write_ipc_signal(&tmp, 9100, Some(8400), false, false).unwrap();
         let backend = CactusIpcBackend {
             ipc_path: tmp.clone(),

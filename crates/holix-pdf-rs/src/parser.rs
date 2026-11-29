@@ -1,7 +1,7 @@
-use singular_core_verified::pdf::pdf_bounds::{
+use holix_core_verified::pdf::pdf_bounds::{
     check_pdf_access, has_pdf_header, validate_pdf_span, PdfAccessVerdict,
 };
-use singular_core_verified::pdf::tile_geom::{checked_rgb_len, PageDims};
+use holix_core_verified::pdf::tile_geom::{checked_rgb_len, PageDims};
 
 /// Errors emitted when validating or rasterizing a PDF document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +126,7 @@ fn verify_inspect_pdf_bytes_no_panic() {
 #[cfg(test)]
 mod tests {
     use super::{inspect_pdf_bytes, PdfAccessError, RasterPage};
-    use singular_core_verified::pdf::tile_geom::PageDims;
+    use holix_core_verified::pdf::tile_geom::PageDims;
 
     #[test]
     fn rejects_missing_header_and_encrypted_pdf() {

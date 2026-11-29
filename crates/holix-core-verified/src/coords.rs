@@ -1,4 +1,4 @@
-/// Asset modality matching `SingularSpec.Modality`.
+/// Asset modality matching `HolixSpec.Modality`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modality {
     Text,
@@ -8,7 +8,7 @@ pub enum Modality {
     Binary,
 }
 
-/// Pixel bounding box matching `SingularSpec.BoundingBox`.
+/// Pixel bounding box matching `HolixSpec.BoundingBox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundingBox {
     pub x: u32,
@@ -17,7 +17,7 @@ pub struct BoundingBox {
     pub height: u32,
 }
 
-/// Slice coordinate matching `SingularSpec.Coordinate`.
+/// Slice coordinate matching `HolixSpec.Coordinate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Coordinate {
     TextRange { start_char: u64, end_char: u64 },

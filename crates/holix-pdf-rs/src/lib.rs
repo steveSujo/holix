@@ -2,11 +2,11 @@ pub mod ocr_pipeline;
 pub mod parser;
 pub mod tiler;
 
-use singular_core_verified::checked_span_end;
-use singular_core_verified::coords::Coordinate;
-use singular_core_verified::pdf::needle_budget::WindowSlice;
-use singular_core_verified::pdf::oracle_gate::{OracleGateConfig, OracleSignals};
-use singular_core_verified::tokens::TokenKind;
+use holix_core_verified::checked_span_end;
+use holix_core_verified::coords::Coordinate;
+use holix_core_verified::pdf::needle_budget::WindowSlice;
+use holix_core_verified::pdf::oracle_gate::{OracleGateConfig, OracleSignals};
+use holix_core_verified::tokens::TokenKind;
 
 use crate::ocr_pipeline::{
     classify_region, pack_all_windows, MirageOcrBackend, NeedleBackend,
@@ -34,14 +34,14 @@ pub struct ExtractedPdfRegion {
 }
 
 /// Layer 2 PDF engine orchestrating bounds checks, tiling, OCR, Needle 3, and Oracle admission.
-pub struct SingularPdfEngine<R, O, N> {
+pub struct HolixPdfEngine<R, O, N> {
     pub config: PdfEngineConfig,
     pub rasterizer: R,
     pub ocr: O,
     pub needle: N,
 }
 
-impl<R, O, N> SingularPdfEngine<R, O, N>
+impl<R, O, N> HolixPdfEngine<R, O, N>
 where
     R: PageRasterizer,
     O: MirageOcrBackend,
@@ -151,13 +151,13 @@ fn verify_pdf_span_no_panic() {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_pdf_span, PdfEngineConfig, SingularPdfEngine};
+    use super::{validate_pdf_span, PdfEngineConfig, HolixPdfEngine};
     use crate::ocr_pipeline::{MirageOcrBackend, MirageOcrResult, NeedleBackend};
     use crate::parser::{PageRasterizer, PdfAccessError, RasterPage};
-    use singular_core_verified::pdf::needle_budget::WindowSlice;
-    use singular_core_verified::pdf::oracle_gate::OracleGateConfig;
-    use singular_core_verified::pdf::tile_geom::{MirageBBox, PageDims, TileRect};
-    use singular_core_verified::tokens::TokenKind;
+    use holix_core_verified::pdf::needle_budget::WindowSlice;
+    use holix_core_verified::pdf::oracle_gate::OracleGateConfig;
+    use holix_core_verified::pdf::tile_geom::{MirageBBox, PageDims, TileRect};
+    use holix_core_verified::tokens::TokenKind;
 
     struct MockRasterizer;
     impl PageRasterizer for MockRasterizer {
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn processes_synthetic_pdf_document_end_to_end() {
-        let engine = SingularPdfEngine {
+        let engine = HolixPdfEngine {
             config: PdfEngineConfig {
                 tile_size: 4,
                 overlap: 0,

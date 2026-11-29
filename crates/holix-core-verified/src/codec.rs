@@ -1,11 +1,11 @@
-/// Literal escape slot metadata matching `SingularSpec.LiteralSlot`.
+/// Literal escape slot metadata matching `HolixSpec.LiteralSlot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiteralSlotMeta {
     pub offset: usize,
     pub len: usize,
 }
 
-/// Deterministic byte-level patch operation matching `SingularSpec.ResidualDelta`.
+/// Deterministic byte-level patch operation matching `HolixSpec.ResidualDelta`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResidualOp {
     pub offset: usize,
