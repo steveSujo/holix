@@ -161,6 +161,16 @@ Example output:
 [{"proj_id":42,"uri":"records.csv","label":"csv rows:1-2 | id,owner,status,priority | TASK-9042,platform-core,open,p1","coord":{"kind":"text_range","start_char":0,"end_char":72}}]
 ```
 
+MCP client configuration (`~/.claude.json`, Claude Desktop, Cursor, or any stdio MCP host):
+
+```json
+{
+  "mcpServers": {
+    "holix": { "command": "holix", "args": ["serve"] }
+  }
+}
+```
+
 ## Needle-in-a-Haystack Benchmark
 
 The in-repo benchmark measures end-to-end discovery, exact span hydration, semantic prose retrieval, and drifted-anchor self-healing across a `168,688`-token corpus built from `40` noisy local Markdown decoys alongside planted needles in local `.csv`, local `.eml` (with a base64 PDF attachment), local `.txt` (unstructured prose queried with `"customs tariffs mitigated"` via `OrionRouter`), and a mounted `.md` repository (`docs`).
@@ -215,6 +225,16 @@ scripts\verify.ps1 -Mode release
 ```
 
 The WSL2 formal pipeline expects `elan`, `cargo-kani`, `charon`, and `aeneas` (default `$HOME/aeneas`, overridable via `AENEAS_ROOT`).
+
+## Acknowledgments
+
+`holix` builds on several open-source projects and verification toolchains so that formal bounds stay decoupled from runtime I/O:
+
+- **Formal Verification:** [Charon](https://github.com/AeneasVerif/charon) and [Aeneas](https://github.com/AeneasVerif/aeneas) for Rust-to-Lean 4 extraction, [Lean 4](https://lean-lang.org/), and [Kani](https://github.com/model-checking/kani) for bounded model checking.
+- **Storage and Parsing:** [SQLite](https://www.sqlite.org/) (`FTS5` / WAL via `rusqlite`), [Tree-sitter](https://tree-sitter.github.io/), [`lopdf`](https://github.com/J-F-Liu/lopdf), [`calamine`](https://github.com/tafia/calamine), and [`orion-vdb`](https://github.com/steveSujo/orion).
+- **Benchmarks:** [AmazonScience/document-haystack](https://github.com/AmazonScience/document-haystack) and Paul Graham's essays used in [`holix-bench`](https://github.com/steveSujo/holix-bench).
+
+Architecture, storage invariants, and verification gates were designed and reviewed by hand, while AI coding assistants handled scaffolding, test generation, and doc polish so that every core bound stays checked by Lean 4 (`0 sorry`), Kani, and E2E benchmarks.
 
 ## License and Author
 

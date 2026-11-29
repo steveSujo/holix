@@ -2,6 +2,39 @@
 
 All notable releases for `holix` follow Semantic Versioning 2.0.0.
 
+## [1.4.0] - 2026-11-29
+
+### Added
+- Pure-Rust per-page PDF text extraction via `lopdf` (`default-features = false`) behind `feature = "pdf"` in `holix-rs`, enabled by default in `holix-cli`.
+- Structural `Depth 0` PDF outlines (`pdf:outline`) and `prose.rs` TextTiling folds per page, emitting fail-closed `TokenKind::OpaqueTransport` markers when a page fails text decoding or yields fewer than 32 non-whitespace characters.
+- Per-page `#p:N` hydration in `holix_hydrate` routed through Layer 1's `allow_raw_hydration` gate and disk staleness checks, flipping `AmazonScience/document-haystack` (`54.14 MB`) to `6/6` recall and `6/6` hydrated in `2,121` tokens with zero `SpanExceedsMaxBytes` failures.
+- `[profile.release]` LTO configuration and `.github/workflows/release.yml` publishing cross-platform binaries and `.sha256` checksums for Linux, macOS, and Windows.
+
+### Changed
+- Detached `crates/holix-pdf-rs` (`hayro-raster`, `cactus-ffi`) from workspace members, `holix-rs`, and `holix-cli` so release builds stay pure Rust while keeping `holix-core-verified/src/pdf/` and `PdfProofs.lean` untouched.
+
+## [1.3.0] - 2026-11-29
+
+### Added
+- Enabled `default = ["sqlite", "semantic"]` on `holix-rs` while keeping `--no-default-features` strictly zero-dependency.
+- Automatic `.holix/router.vdb` updates and stale `proj_id` pruning during `holix ingest` and `holix_ingest`, with `--no-semantic` and `no_semantic: true` opt-outs plus `holix reindex` for clean rebuilds.
+
+### Changed
+- Cached a warm `OrionRouter` handle inside `holix serve` and guarded mounted lexical matches against local vector fallback starvation.
+- Generalized pinned entity extraction to `[A-Z]{2,8}-[A-Za-z0-9-]+` and removed domain-specific framing across docs and benchmarks.
+
+## [1.2.0] - 2026-11-29
+
+### Added
+- Unified semantic graph, `semantic_edges`, `annotations_fts`, and `blackboard_fts` persistence in SQLite alongside `holix_link`, `holix_blackboard`, and anchored `holix_annotate` notes.
+- Hybrid RRF retrieval (`retrieve_context_hybrid`) with bounded `expand_hops` traversal in `holix_discover`.
+
+## [1.1.0] - 2026-11-29
+
+### Added
+- Deterministic `TextTiling` prose slicing and extractive entity-anchored labeling in `crates/holix-rs/src/prose.rs`.
+- `orion-vdb` HNSW semantic router (`OrionRouter`) and `FeatureHashEmbedder` behind `feature = "semantic"`.
+
 ## [1.0.0] - 2026-11-29
 
 ### Added
