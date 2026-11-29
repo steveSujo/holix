@@ -835,22 +835,62 @@ pub(crate) fn handle_federated_tool_call(
 
                 let remaining = budget.saturating_sub(total_tokens);
                 if remaining > 0 {
-                    let bundle = holix_rs::blackboard::retrieve_context_with_tags(
-                        &repo.cache.store,
-                        RetrievalQueryCore {
-                            filter: MetadataFilterCore {
-                                required_asset_id: effective_asset_id,
-                                required_modality: None,
-                                required_extractor: None,
-                            },
-                            requested_depth: 1,
-                            max_token_budget: remaining,
-                            discovery_mode: true,
+                    let query_core = RetrievalQueryCore {
+                        filter: MetadataFilterCore {
+                            required_asset_id: effective_asset_id,
+                            required_modality: None,
+                            required_extractor: None,
                         },
-                        64,
-                        effective_query,
-                        &required_tags,
-                    )
+                        requested_depth: 1,
+                        max_token_budget: remaining,
+                        discovery_mode: true,
+                    };
+                    let vdb_path = repo
+                        .db_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("router.vdb");
+                    let bundle = if let Some(q_str) =
+                        effective_query.map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        if vdb_path.exists() {
+                            if let Ok(router) = holix_rs::semantic::OrionRouter::open(&vdb_path) {
+                                holix_rs::blackboard::retrieve_context_hybrid(
+                                    &repo.cache.store,
+                                    &router,
+                                    &holix_rs::semantic::FeatureHashEmbedder,
+                                    query_core,
+                                    64,
+                                    q_str,
+                                    &required_tags,
+                                )
+                            } else {
+                                holix_rs::blackboard::retrieve_context_with_tags(
+                                    &repo.cache.store,
+                                    query_core,
+                                    64,
+                                    effective_query,
+                                    &required_tags,
+                                )
+                            }
+                        } else {
+                            holix_rs::blackboard::retrieve_context_with_tags(
+                                &repo.cache.store,
+                                query_core,
+                                64,
+                                effective_query,
+                                &required_tags,
+                            )
+                        }
+                    } else {
+                        holix_rs::blackboard::retrieve_context_with_tags(
+                            &repo.cache.store,
+                            query_core,
+                            64,
+                            effective_query,
+                            &required_tags,
+                        )
+                    }
                     .ok_or_else(|| "budget packing failed".to_string())?;
                     total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
                     let mut seen_ann = std::collections::BTreeSet::new();

@@ -756,10 +756,15 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         "JVBERi0xLjQKAAAA\r\n--B1--\r\n"
     );
     let mount_needle = "# Contract Addendum NEEDLE-MOUNT-8821\n\nClause 9: applies to all regions.\n";
-    raw_bytes += csv_doc.len() + eml_doc.len() + mount_needle.len();
+    let prose_needle = format!(
+        "{}\n\nEuropean freight shipments face updated customs tariff mitigation rules for SKU-9042 starting next quarter.\n",
+        "Quarterly infrastructure budgeting focuses on database storage tiers and regional failover drills. ".repeat(12)
+    );
+    raw_bytes += csv_doc.len() + eml_doc.len() + mount_needle.len() + prose_needle.len();
 
     std::fs::write(local_dir.join("catalog.csv"), csv_doc).unwrap();
     std::fs::write(local_dir.join("rfq.eml"), eml_doc).unwrap();
+    std::fs::write(local_dir.join("logistics_memo.txt"), prose_needle).unwrap();
     std::fs::write(mount_dir.join("addendum.md"), mount_needle).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_holix");
@@ -771,6 +776,12 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         .success());
     assert!(Command::new(bin)
         .args(["ingest", "."])
+        .current_dir(&local_dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin)
+        .arg("reindex")
         .current_dir(&local_dir)
         .status()
         .unwrap()
@@ -819,6 +830,7 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         ("SKU-9042", "catalog.csv"),
         ("NEEDLE-ALPHA-7719", "rfq.eml"),
         ("NEEDLE-MOUNT-8821", "addendum.md"),
+        ("customs tariffs mitigated", "logistics_memo.txt"),
     ] {
         let payload = run_discover(q, 128);
         total_discover_tokens += payload["total_tokens"].as_u64().unwrap_or(0);
@@ -835,7 +847,7 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
             eprintln!("MISS q={q} projs={projs:?}");
         }
     }
-    assert_eq!(hits_128, 3, "expected 3/3 Recall@128 including mounted needle");
+    assert_eq!(hits_128, 4, "expected 4/4 Recall@128 including semantic prose and mounted needle");
 
     // Hydrate each matched ref via holix_hydrate and count hydrated tokens.
     for r in &matched_refs {
@@ -898,7 +910,7 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     let raw_tokens = raw_bytes / 4;
     let reduction_pct = 100.0 * (1.0 - (total_holix_tokens as f64 / raw_tokens as f64));
     eprintln!(
-        "NIAH_BENCH raw_tokens={raw_tokens} discover_tokens={total_discover_tokens} hydrate_tokens={total_hydrate_tokens} holix_tokens={total_holix_tokens} reduction_pct={reduction_pct:.2}% recall_128={hits_128}/3 elapsed_ms={elapsed_ms}"
+        "NIAH_BENCH raw_tokens={raw_tokens} discover_tokens={total_discover_tokens} hydrate_tokens={total_hydrate_tokens} holix_tokens={total_holix_tokens} reduction_pct={reduction_pct:.2}% recall_128={hits_128}/4 elapsed_ms={elapsed_ms}"
     );
 
     let _ = std::fs::remove_dir_all(&base);
