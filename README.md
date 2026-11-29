@@ -23,14 +23,16 @@ The workspace splits formal invariants, runtime indexing, and transport into thr
 
 ## Complexity
 
-Where `B` is raw corpus bytes, `N` is indexed entries (folds, edges, blackboard, annotations), `D` is embedding dimension (`64` default `FeatureHashEmbedder`, or `384` at `1 byte/dim` SQ8), and `S` is hydrated span bytes (`<= 4 MiB`):
+Where `B` is raw corpus bytes, `N` is indexed entries (folds, edges, blackboard, annotations), `D` is embedding dimension (`64` default `FeatureHashEmbedder`, `1 byte/dim` SQ8 in `orion`), `ef` is the HNSW search beam width, `K` is top-K candidates, and `S` is hydrated span bytes (`<= 4 MiB`):
 
 | Operation | Time | Space / Disk |
 | :--- | :--- | :--- |
 | **`holix ingest` (full)** | `O(B + N * D * log N)` | Disk `O(N * D)`, zero raw file copies |
 | **`holix ingest` (incremental)** | `O(B_dirty + n_dirty * D * log N)` | Appends to `.vdb.delta` without rewriting `.vdb` |
-| **`holix_discover`** | `O(ef * D * log N + K log K)` | RAM `O(K + ef)` per query |
-| **`holix_hydrate`** | `O(S)` bounded | RAM `O(S) <= 4 MiB` (Layer 1 fail-closed gate) |
+| **`holix_discover` (warm)** | `O(ef * D * log N + K log K)` | RAM `O(K + ef)` per query |
+| **`holix_hydrate` (byte spans)** | `O(S)` bounded | RAM `O(S) <= 4 MiB` (Layer 1 fail-closed gate) |
+
+
 
 ## Storage Decoupling (`BlobSource` and `ingest_bytes`)
 
