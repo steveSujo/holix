@@ -77,6 +77,81 @@ pub fn retrieve_context_with_tags(
     })
 }
 
+/// Runs hybrid lexical + semantic RRF retrieval over `store` and `router`, then packs via Layer 1.
+#[cfg(feature = "semantic")]
+pub fn retrieve_context_hybrid(
+    store: &IndexStore,
+    router: &dyn crate::semantic::VectorRouter,
+    embedder: &dyn crate::semantic::Embedder,
+    query: RetrievalQueryCore,
+    max_results: usize,
+    text_query: &str,
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Option<RetrievalBundle> {
+    if max_results == 0 {
+        return None;
+    }
+    let lexical_pairs = store.candidates_matching(query.requested_depth as usize, Some(text_query));
+    let lexical_ids: Vec<u32> = lexical_pairs.iter().map(|(pid, _)| *pid).collect();
+
+    let vec_hits: Vec<(u32, f32)> = embedder
+        .embed(text_query)
+        .ok()
+        .and_then(|qvec| {
+            router
+                .search_kinds(&qvec, max_results.saturating_mul(2), &[crate::semantic::SemanticKind::Fold])
+                .ok()
+        })
+        .map(|hits| {
+            hits.into_iter()
+                .filter_map(|(sid, dist)| u32::try_from(sid.local_id()).ok().map(|pid| (pid, dist)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let fused_ids = crate::semantic::reciprocal_rank_fusion(&lexical_ids, &vec_hits, 60.0);
+    let mut by_id: std::collections::HashMap<u32, _> =
+        store
+            .candidates_matching(query.requested_depth as usize, None)
+            .into_iter()
+            .collect();
+
+    let mut pairs = Vec::new();
+    for pid in fused_ids {
+        if let Some(cand) = by_id.remove(&pid) {
+            if !required_tags.is_empty() {
+                let tag_ok = store.asset(cand.asset_id).is_some_and(|asset| {
+                    required_tags
+                        .iter()
+                        .all(|(k, v)| asset.tags.get(k) == Some(v))
+                });
+                if !tag_ok {
+                    continue;
+                }
+            }
+            pairs.push((pid, cand));
+        }
+    }
+
+    let cands: Vec<_> = pairs.iter().map(|(_, c)| *c).collect();
+    let mut out_indices = vec![0usize; max_results];
+    let summary = pack_within_budget(&cands, query, &mut out_indices)?;
+
+    let mut projections = Vec::with_capacity(summary.selected_count);
+    for &idx in out_indices.iter().take(summary.selected_count) {
+        let &(proj_id, _) = pairs.get(idx)?;
+        if let Some(proj) = store.projection(proj_id) {
+            projections.push(proj.clone());
+        }
+    }
+
+    Some(RetrievalBundle {
+        summary,
+        projections,
+        raw_hydration_allowed: allow_raw_hydration(query.discovery_mode),
+    })
+}
+
 /// Typed agent observation posted to the shared discovery Blackboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlackboardEntry {

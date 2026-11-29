@@ -3,6 +3,9 @@ pub mod hydrate;
 pub mod ingest;
 pub mod lattice_index;
 pub mod persist;
+pub mod prose;
+#[cfg(feature = "semantic")]
+pub mod semantic;
 pub mod store;
 
 use holix_core_verified::checked_span_end;

@@ -28,7 +28,7 @@ impl From<PdfAccessError> for IngestError {
 }
 
 /// Estimates a deterministic token count from UTF-8 byte length (minimum 1 token).
-fn estimate_text_tokens(byte_len: usize) -> u32 {
+pub(crate) fn estimate_text_tokens(byte_len: usize) -> u32 {
     let approx = (byte_len / 4).max(1);
     u32::try_from(approx).unwrap_or(u32::MAX)
 }
@@ -554,6 +554,21 @@ pub fn ingest_bytes(
             {
                 unreachable!()
             }
+        } else if ext == "txt"
+            || ext == "log"
+            || ext == "text/plain"
+            || ((ext == "md" || ext == "markdown" || ext == "text/markdown")
+                && text.len() > 1024
+                && !text.lines().any(|l| l.trim_start().starts_with('#')))
+        {
+            crate::prose::ingest_prose_with_texttiling(
+                &mut tmp_store,
+                asset_id,
+                logical_uri,
+                1,
+                text,
+                &mut next_proj_id,
+            )?
         } else {
             #[cfg(feature = "tree-sitter-ast")]
             {

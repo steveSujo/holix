@@ -75,6 +75,8 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Rebuild .holix/router.vdb from .holix/index.db deterministically
+    Reindex,
 }
 
 #[derive(Debug, Subcommand)]
@@ -247,7 +249,39 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Commands::Reindex => match run_reindex(&cli.db) {
+            Ok((vdb_path, count)) => {
+                println!("holix: reindexed {count} vectors into {}", vdb_path.display());
+            }
+            Err(e) => {
+                eprintln!("holix: reindex error: {e}");
+                std::process::exit(1);
+            }
+        },
     }
+}
+
+fn run_reindex(db_path: &std::path::Path) -> Result<(PathBuf, usize), String> {
+    use holix_rs::semantic::{Embedder, FeatureHashEmbedder, OrionRouter, SemanticId, SemanticKind, VectorRouter};
+    let snap = load_snapshot_readonly(db_path).map_err(|e| format!("{e:?}"))?;
+    let vdb_path = db_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("router.vdb");
+    let _ = std::fs::remove_file(&vdb_path);
+    let _ = std::fs::remove_file(format!("{}.delta", vdb_path.display()));
+    let mut router = OrionRouter::open(&vdb_path).map_err(|e| e.to_string())?;
+    let embedder = FeatureHashEmbedder;
+    let mut count = 0usize;
+    for (&pid, proj) in &snap.projections {
+        if let Ok(vec) = embedder.embed(&proj.label) {
+            router
+                .upsert(SemanticId::new(SemanticKind::Fold, u64::from(pid)), &vec)
+                .map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+    Ok((vdb_path, count))
 }
 
 fn parse_tag_kv(raw: &str) -> Result<(String, String), String> {
