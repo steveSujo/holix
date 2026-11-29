@@ -74,6 +74,9 @@ pub fn ingest_markdown_or_code(
         payload_len: text.len() as u64,
         uri,
         mtime_ms: 0,
+        locator: None,
+        immutable: false,
+        tags: std::collections::BTreeMap::new(),
     })?;
 
     let mut ids = Vec::new();
@@ -152,6 +155,9 @@ where
         payload_len: bytes.len() as u64,
         uri,
         mtime_ms: 0,
+        locator: None,
+        immutable: false,
+        tags: std::collections::BTreeMap::new(),
     })?;
 
     let mut ids = Vec::with_capacity(regions.len());
@@ -267,6 +273,9 @@ pub fn ingest_yaml(
         payload_len: text.len() as u64,
         uri,
         mtime_ms: 0,
+        locator: None,
+        immutable: false,
+        tags: std::collections::BTreeMap::new(),
     })?;
 
     let mut boundaries: Vec<usize> = Vec::new();
@@ -370,6 +379,9 @@ pub fn ingest_tree_sitter_ast(
         payload_len: text.len() as u64,
         uri,
         mtime_ms: 0,
+        locator: None,
+        immutable: false,
+        tags: std::collections::BTreeMap::new(),
     })?;
 
     let root = tree.root_node();
@@ -420,6 +432,182 @@ fn verify_ingest_patch_no_panic() {
     if !ok {
         assert!(buf == orig);
     }
+}
+
+/// Pushes an in-memory payload directly into `snap` under `logical_uri` without touching `std::fs`.
+/// Replaces any existing asset sharing `logical_uri` so repeated pushes never create duplicates.
+pub fn ingest_bytes(
+    snap: &mut crate::persist::IndexSnapshot,
+    logical_uri: String,
+    locator: Option<String>,
+    ext_or_mime: &str,
+    bytes: &[u8],
+    immutable: bool,
+    tags: std::collections::BTreeMap<String, String>,
+) -> Result<u64, IngestError> {
+    if bytes.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+
+    let existing_id = snap
+        .assets
+        .iter()
+        .find(|(_, (asset, _))| asset.uri == logical_uri)
+        .map(|(&aid, _)| aid);
+    let asset_id = match existing_id {
+        Some(aid) => {
+            snap.drop_asset(aid);
+            aid
+        }
+        None => snap
+            .assets
+            .keys()
+            .max()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1),
+    };
+
+    let mut next_proj_id = snap
+        .projections
+        .keys()
+        .max()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    let ext = ext_or_mime.trim().trim_start_matches('.').to_ascii_lowercase();
+    let is_pdf = ext == "pdf" || ext == "application/pdf";
+    let mut tmp_store = IndexStore::new();
+
+    if is_pdf {
+        let proj_id = next_proj_id;
+        let kind = if holix_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
+            TokenKind::Semantic
+        } else {
+            TokenKind::OpaqueTransport
+        };
+        let asset = AssetRecord {
+            asset_id,
+            modality: Modality::Pdf,
+            payload_len: bytes.len() as u64,
+            uri: logical_uri.clone(),
+            mtime_ms: 0,
+            locator,
+            immutable,
+            tags,
+        };
+        let proj = FoldedProjection {
+            id: proj_id,
+            asset_id,
+            modality: Modality::Pdf,
+            extractor_id: 1,
+            coord: Coordinate::BinarySpan {
+                byte_offset: 0,
+                length: bytes.len() as u64,
+            },
+            layer_tokens: vec![estimate_text_tokens(bytes.len())],
+            kinds: vec![kind],
+            label: make_projection_label(&format!("pdf:{logical_uri}")),
+        };
+        let hash = crate::persist::content_hash_64(bytes);
+        snap.assets.insert(asset_id, (asset, hash));
+        snap.projections.insert(proj.id, proj);
+        return Ok(asset_id);
+    }
+
+    let text_opt = std::str::from_utf8(bytes).ok();
+    let proj_ids = if let Some(text) = text_opt {
+        if ext == "yml" || ext == "yaml" || ext == "application/yaml" || ext == "text/yaml" {
+            ingest_yaml(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+        } else {
+            #[cfg(feature = "tree-sitter-ast")]
+            {
+                let ast_lang = match ext.as_str() {
+                    "rs" | "text/rust" => Some(AstLanguage::Rust),
+                    "py" | "text/x-python" => Some(AstLanguage::Python),
+                    "md" | "markdown" | "text/markdown" => Some(AstLanguage::Markdown),
+                    _ => None,
+                };
+                if let Some(lang) = ast_lang {
+                    ingest_tree_sitter_ast(
+                        &mut tmp_store,
+                        asset_id,
+                        logical_uri,
+                        1,
+                        lang,
+                        text,
+                        &mut next_proj_id,
+                    )?
+                } else {
+                    ingest_markdown_or_code(
+                        &mut tmp_store,
+                        asset_id,
+                        logical_uri,
+                        Modality::Text,
+                        1,
+                        text,
+                        &mut next_proj_id,
+                    )?
+                }
+            }
+            #[cfg(not(feature = "tree-sitter-ast"))]
+            {
+                ingest_markdown_or_code(
+                    &mut tmp_store,
+                    asset_id,
+                    logical_uri,
+                    Modality::Text,
+                    1,
+                    text,
+                    &mut next_proj_id,
+                )?
+            }
+        }
+    } else {
+        let proj_id = next_proj_id;
+        tmp_store.register_asset(AssetRecord {
+            asset_id,
+            modality: Modality::Binary,
+            payload_len: bytes.len() as u64,
+            uri: logical_uri.clone(),
+            mtime_ms: 0,
+            locator: None,
+            immutable: false,
+            tags: std::collections::BTreeMap::new(),
+        })?;
+        tmp_store.insert_projection(FoldedProjection {
+            id: proj_id,
+            asset_id,
+            modality: Modality::Binary,
+            extractor_id: 1,
+            coord: Coordinate::BinarySpan {
+                byte_offset: 0,
+                length: bytes.len() as u64,
+            },
+            layer_tokens: vec![estimate_text_tokens(bytes.len())],
+            kinds: vec![TokenKind::OpaqueTransport],
+            label: make_projection_label(&format!("binary:{logical_uri}")),
+        })?;
+        vec![proj_id]
+    };
+
+    let mut asset = tmp_store
+        .asset(asset_id)
+        .cloned()
+        .ok_or(IngestError::EmptyPayload)?;
+    asset.locator = locator;
+    asset.immutable = immutable;
+    asset.tags = tags;
+
+    let hash = crate::persist::content_hash_64(bytes);
+    snap.assets.insert(asset_id, (asset, hash));
+    for pid in proj_ids {
+        if let Some(proj) = tmp_store.projection(pid) {
+            snap.projections.insert(pid, proj.clone());
+        }
+    }
+    Ok(asset_id)
 }
 
 #[cfg(test)]
@@ -636,5 +824,44 @@ stories:
             labels.iter().any(|l| l.starts_with("TASK-M8-002: Implement uri.rs")),
             "expected TASK-M8-002 label, got {labels:?}"
         );
+    }
+
+    #[test]
+    fn ingest_bytes_indexes_immutable_blob_without_filesystem_path() {
+        use std::collections::BTreeMap;
+        use crate::persist::IndexSnapshot;
+
+        let mut snap = IndexSnapshot::default();
+        let mut tags = BTreeMap::new();
+        tags.insert("customer_id".to_string(), "cust-99".to_string());
+
+        let aid1 = super::ingest_bytes(
+            &mut snap,
+            "crm/cust-99/note.md".to_string(),
+            Some("s3://crm/v1".to_string()),
+            "md",
+            b"# First\nHello",
+            true,
+            tags.clone(),
+        )
+        .unwrap();
+        assert_eq!(snap.assets.len(), 1);
+        assert_eq!(snap.assets[&aid1].0.locator.as_deref(), Some("s3://crm/v1"));
+        assert!(snap.assets[&aid1].0.immutable);
+        assert_eq!(snap.assets[&aid1].0.tags, tags);
+
+        let aid2 = super::ingest_bytes(
+            &mut snap,
+            "crm/cust-99/note.md".to_string(),
+            Some("s3://crm/v2".to_string()),
+            "md",
+            b"# Updated\nWorld",
+            true,
+            tags,
+        )
+        .unwrap();
+        assert_eq!(aid1, aid2);
+        assert_eq!(snap.assets.len(), 1);
+        assert_eq!(snap.assets[&aid2].0.locator.as_deref(), Some("s3://crm/v2"));
     }
 }

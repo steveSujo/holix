@@ -6,6 +6,11 @@ pub mod persist;
 pub mod store;
 
 use holix_core_verified::checked_span_end;
+pub use hydrate::{
+    hydrate_projection, hydrate_projection_with_source, BlobSource, FsBlobSource, HydrateError,
+    DEFAULT_MAX_HYDRATE_BYTES,
+};
+pub use ingest::ingest_bytes;
 use holix_core_verified::retrieval::RetrievalQueryCore;
 
 use crate::blackboard::{retrieve_context, Blackboard, RetrievalBundle};
