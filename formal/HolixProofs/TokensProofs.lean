@@ -1,13 +1,13 @@
 import Aeneas
-import SingularSpec.FoldedTokenProjections
-import SingularCoreVerified.Types
-import SingularCoreVerified.Funs
+import HolixSpec.FoldedTokenProjections
+import HolixCoreVerified.Types
+import HolixCoreVerified.Funs
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
-namespace SingularProofs.Tokens
+namespace HolixProofs.Tokens
 
-open singular_core_verified
+open holix_core_verified
 
 @[simp]
 def sumU32List : List Std.U32 → Nat
@@ -203,4 +203,4 @@ theorem projection_is_only_opaque_no_panic
   | vis _ _ => simp [hm] at h
   | div => simp [hm] at h
 
-end SingularProofs.Tokens
+end HolixProofs.Tokens

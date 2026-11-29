@@ -1,15 +1,15 @@
 import Aeneas
-import SingularSpec.ContextLeanRetrieval
-import SingularProofs.AeneasHelpers
-import SingularProofs.CoordsProofs
-import SingularCoreVerified.Types
-import SingularCoreVerified.Funs
+import HolixSpec.ContextLeanRetrieval
+import HolixProofs.AeneasHelpers
+import HolixProofs.CoordsProofs
+import HolixCoreVerified.Types
+import HolixCoreVerified.Funs
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
-namespace SingularProofs.Retrieval
+namespace HolixProofs.Retrieval
 
-open singular_core_verified
+open holix_core_verified
 
 @[step]
 theorem matches_filter_spec
@@ -116,8 +116,8 @@ theorem pack_within_budget_loop_spec
           step*
           all_goals try (simp_all; done)
           · simp only [core.num.Usize.saturating_add]
-            have hs := SingularProofs.Helpers.usize_saturating_add_one sel1 (by scalar_tac)
-            have hi_s := SingularProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
+            have hs := HolixProofs.Helpers.usize_saturating_add_one sel1 (by scalar_tac)
+            have hi_s := HolixProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
             rw [hs, hi_s]
             refine ⟨by scalar_tac, ?_, by scalar_tac, ?_, by scalar_tac⟩
             · simp_all [Slice.set_opt]
@@ -135,7 +135,7 @@ theorem pack_within_budget_loop_spec
                   | ret r => simp only [hret, WP.spec_ok] at hm; simp [hm]
                   | vis _ _ => simp [hret] at hm
                   | div => simp [hret] at hm
-                · have hv' := SingularProofs.Coords.validate_coordinate_spec
+                · have hv' := HolixProofs.Coords.validate_coordinate_spec
                     (candidates.val[i1.val]'hi1_lt).coord
                     (candidates.val[i1.val]'hi1_lt).payload_len
                   simp_all
@@ -150,12 +150,12 @@ theorem pack_within_budget_loop_spec
                 exact (hprev1 j hj_prev).2
           all_goals
             simp only [core.num.Usize.saturating_add]
-            have hi_s := SingularProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
+            have hi_s := HolixProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
             rw [hi_s]
             refine ⟨by scalar_tac, hsel1, htot1, hprev1, by scalar_tac⟩
         · simp [hb]
           simp only [core.num.Usize.saturating_add]
-          have hi_s := SingularProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
+          have hi_s := HolixProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
           rw [hi_s]
           refine ⟨by scalar_tac, hsel1, htot1, hprev1, by scalar_tac⟩
     · simp only [hlt, ↓reduceIte, WP.spec_ok]
@@ -194,4 +194,4 @@ theorem pack_within_budget_no_panic
   | vis _ _ => simp [hm] at h
   | div => simp [hm] at h
 
-end SingularProofs.Retrieval
+end HolixProofs.Retrieval

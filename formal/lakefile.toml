@@ -1,17 +1,17 @@
-name = "SingularSpec"
+name = "HolixSpec"
 version = "0.8.0"
-defaultTargets = ["SingularSpec", "SingularCoreVerified", "SingularProofs"]
+defaultTargets = ["HolixSpec", "HolixCoreVerified", "HolixProofs"]
 
 [[require]]
 name = "aeneas"
 path = "/home/stevesp/aeneas/backends/lean"
 
 [[lean_lib]]
-name = "SingularSpec"
+name = "HolixSpec"
 
 [[lean_lib]]
-name = "SingularCoreVerified"
-srcDir = "SingularGenerated"
+name = "HolixCoreVerified"
+srcDir = "HolixGenerated"
 
 [[lean_lib]]
-name = "SingularProofs"
+name = "HolixProofs"

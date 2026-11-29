@@ -1,7 +1,7 @@
-import SingularSpec.AssetsAndSlices
-import SingularSpec.FoldedTokenProjections
+import HolixSpec.AssetsAndSlices
+import HolixSpec.FoldedTokenProjections
 
-namespace singular
+namespace holix
 
 structure LiteralSlot where
   offset : Nat
@@ -48,4 +48,4 @@ theorem perceptual_exactness_with_residual (c : Codec) (raw : List UInt8)
     c.patchWithResidual (c.decode stream) delta = raw := by
   apply Codec.residual_law <;> assumption
 
-end singular
+end holix

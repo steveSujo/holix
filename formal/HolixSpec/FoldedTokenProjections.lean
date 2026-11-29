@@ -1,6 +1,6 @@
-import SingularSpec.AssetsAndSlices
+import HolixSpec.AssetsAndSlices
 
-namespace singular
+namespace holix
 
 inductive Token where
   | semantic (id : Nat) (label : String)
@@ -61,4 +61,4 @@ theorem namespace_isolation (id : Nat) (payload : List UInt8)
     Token.opaqueTransport id payload ≠ Token.semantic semId label := by
   simp
 
-end singular
+end holix

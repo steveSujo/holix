@@ -1,14 +1,14 @@
 import Aeneas
-import SingularSpec.HardTokenRoundTripping
-import SingularProofs.AeneasHelpers
-import SingularCoreVerified.Types
-import SingularCoreVerified.Funs
+import HolixSpec.HardTokenRoundTripping
+import HolixProofs.AeneasHelpers
+import HolixCoreVerified.Types
+import HolixCoreVerified.Funs
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
-namespace SingularProofs.Codec
+namespace HolixProofs.Codec
 
-open singular_core_verified
+open holix_core_verified
 
 @[simp]
 def applyOps (buf : List Std.U8) : List codec.ResidualOp → List Std.U8
@@ -63,7 +63,7 @@ theorem validate_residual_offsets_loop_spec
         refine ⟨i1.val, by omega, hi1_lt, ?_⟩
         simp_all
       case h2 =>
-        have hs := SingularProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
+        have hs := HolixProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
         rw [hs]
         refine ⟨by scalar_tac, by scalar_tac, ?_, by scalar_tac⟩
         intro j hj1 hj2
@@ -122,11 +122,11 @@ theorem apply_residual_patch_loop_spec
         simp_all; omega
       · simp only [lift]
         step*
-        have hs := SingularProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
+        have hs := HolixProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
         rw [hs]
         refine ⟨by scalar_tac, ?_, ?_, by scalar_tac⟩
         · simp_all [Slice.set_opt]
-        · simp [Slice.set_opt, SingularProofs.Helpers.list_set_opt_some, hval]
+        · simp [Slice.set_opt, HolixProofs.Helpers.list_set_opt_some, hval]
           rw [applyOps_take_succ buf.val ops.val i1.val hi1_lt]
           simp_all
     · simp only [hlt, ↓reduceIte, WP.spec_ok]
@@ -154,4 +154,4 @@ theorem apply_residual_patch_no_panic
   | vis _ _ => simp [hm] at h
   | div => simp [hm] at h
 
-end SingularProofs.Codec
+end HolixProofs.Codec

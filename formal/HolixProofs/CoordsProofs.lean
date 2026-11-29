@@ -1,20 +1,20 @@
 import Aeneas
-import SingularSpec.AssetsAndSlices
-import SingularCoreVerified.Types
-import SingularCoreVerified.Funs
+import HolixSpec.AssetsAndSlices
+import HolixCoreVerified.Types
+import HolixCoreVerified.Funs
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
-namespace SingularProofs.Coords
+namespace HolixProofs.Coords
 
-open singular_core_verified
+open holix_core_verified
 
 @[simp]
-def toSpecBBox (b : coords.BoundingBox) : singular.BoundingBox :=
+def toSpecBBox (b : coords.BoundingBox) : holix.BoundingBox :=
   { x := b.x.val, y := b.y.val, width := b.width.val, height := b.height.val }
 
 @[simp]
-def toSpecCoord : coords.Coordinate → singular.Coordinate
+def toSpecCoord : coords.Coordinate → holix.Coordinate
   | .TextRange s e => .textRange s.val e.val
   | .PdfRegion page bbox => .pdfRegion page.val (toSpecBBox bbox)
   | .MediaTimestamp s e => .mediaTimestamp s.val e.val
@@ -28,24 +28,24 @@ theorem validate_coordinate_spec
   cases coord with
   | TextRange s e =>
     unfold coords.validate_coordinate
-    simp [toSpecCoord, singular.Coordinate.isValidFor]
+    simp [toSpecCoord, holix.Coordinate.isValidFor]
   | PdfRegion page bbox =>
     unfold coords.validate_coordinate
-    simp [toSpecCoord, singular.Coordinate.isValidFor]
+    simp [toSpecCoord, holix.Coordinate.isValidFor]
     split_ifs with hw
     · simp; omega
     · simp; omega
   | MediaTimestamp s e =>
     unfold coords.validate_coordinate
-    simp [toSpecCoord, singular.Coordinate.isValidFor]
+    simp [toSpecCoord, holix.Coordinate.isValidFor]
   | BinarySpan off len =>
     unfold coords.validate_coordinate
     step*
-    · simp only [toSpecCoord, singular.Coordinate.isValidFor]
+    · simp only [toSpecCoord, holix.Coordinate.isValidFor]
       apply Bool.eq_iff_iff.mpr
       simp only [decide_eq_true_eq]
       constructor <;> scalar_tac
-    · simp only [toSpecCoord, singular.Coordinate.isValidFor]
+    · simp only [toSpecCoord, holix.Coordinate.isValidFor]
       scalar_tac
 
 theorem validate_coordinate_no_panic
@@ -57,4 +57,4 @@ theorem validate_coordinate_no_panic
   | vis _ _ => simp [hm] at h
   | div => simp [hm] at h
 
-end SingularProofs.Coords
+end HolixProofs.Coords

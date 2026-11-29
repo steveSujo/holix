@@ -1,8 +1,8 @@
-import SingularSpec.AssetsAndSlices
-import SingularSpec.FoldedTokenProjections
-import SingularSpec.UnifiedConceptLattice
+import HolixSpec.AssetsAndSlices
+import HolixSpec.FoldedTokenProjections
+import HolixSpec.UnifiedConceptLattice
 
-namespace singular
+namespace holix
 
 structure MetadataFilter where
   requiredAssetId : Option String
@@ -82,4 +82,4 @@ theorem lazy_hydration_invariant (q : RetrievalQuery) (res : RetrievalResult)
     res.rawPayload = none := by
   exact h_valid.2.1 h_disc
 
-end singular
+end holix

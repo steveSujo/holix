@@ -1,4 +1,4 @@
-namespace singular
+namespace holix
 
 inductive Modality where
   | text
@@ -78,4 +78,4 @@ theorem asset_immutability (store : AssetStore) (h_ca : store.isContentAddressed
     a.payloadLen = b.payloadLen ∧ a.modality = b.modality := by
   exact h_ca a b ha hb h_hash
 
-end singular
+end holix

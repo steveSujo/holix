@@ -1,14 +1,14 @@
 import Aeneas
-import SingularProofs.AeneasHelpers
-import SingularProofs.CoordsProofs
-import SingularCoreVerified.Types
-import SingularCoreVerified.Funs
+import HolixProofs.AeneasHelpers
+import HolixProofs.CoordsProofs
+import HolixCoreVerified.Types
+import HolixCoreVerified.Funs
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
-namespace SingularProofs.Pdf
+namespace HolixProofs.Pdf
 
-open singular_core_verified
+open holix_core_verified
 
 /-! ## 1. `pdf_bounds` -/
 
@@ -29,7 +29,7 @@ theorem has_pdf_header_loop_spec
       have hi1_hdr : i1.val < header.val.length := by omega
       simp only [Array.to_slice, core.slice.Slice.get, core.num.Usize.saturating_add, lift]
       step*
-      have hs := SingularProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
+      have hs := HolixProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
       rw [hs]
       exact ⟨by scalar_tac, by scalar_tac⟩
     · simp [hlt, WP.spec_ok]
@@ -58,9 +58,9 @@ theorem validate_pdf_span_spec (offset len file_len : Std.U64) :
     pdf.pdf_bounds.validate_pdf_span offset len file_len ⦃ res =>
       res = decide (offset.val + len.val ≤ file_len.val) ⦄ := by
   unfold pdf.pdf_bounds.validate_pdf_span
-  have h := SingularProofs.Coords.validate_coordinate_spec
+  have h := HolixProofs.Coords.validate_coordinate_spec
     (coords.Coordinate.BinarySpan offset len) file_len
-  simpa [SingularProofs.Coords.toSpecCoord, singular.Coordinate.isValidFor] using h
+  simpa [HolixProofs.Coords.toSpecCoord, holix.Coordinate.isValidFor] using h
 
 theorem validate_pdf_span_no_panic (offset len file_len : Std.U64) :
     ∃ res, pdf.pdf_bounds.validate_pdf_span offset len file_len = ok res := by
@@ -237,7 +237,7 @@ theorem compute_tile_grid_loop_spec
         cases hx_add : x1.checked_add step_sz
         · step*
           cases hy_add : y1.checked_add step_sz <;> step*
-          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+          · have hs := HolixProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
             simp only [hs]
             refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
             intro j hj
@@ -247,7 +247,7 @@ theorem compute_tile_grid_loop_spec
             · have hj_prev : j < count1.val := by scalar_tac
               simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
               exact (hprev1 j hj_prev).2
-          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+          · have hs := HolixProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
             simp only [hs]
             refine ⟨by simp [Slice.set_opt]; scalar_tac, by simp [Slice.set_opt]; scalar_tac, hw, ?_, by simp [Slice.set_opt]; scalar_tac⟩
             intro j hj
@@ -258,7 +258,7 @@ theorem compute_tile_grid_loop_spec
               simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
               exact (hprev1 j hj_prev).2
         · step*
-          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+          · have hs := HolixProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
             simp only [hs]
             refine ⟨by simp [Slice.set_opt]; scalar_tac, by simp [Slice.set_opt]; scalar_tac, by scalar_tac, ?_, by simp [Slice.set_opt]; scalar_tac⟩
             intro j hj
@@ -268,7 +268,7 @@ theorem compute_tile_grid_loop_spec
             · have hj_prev : j < count1.val := by scalar_tac
               simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
               exact (hprev1 j hj_prev).2
-          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+          · have hs := HolixProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
             simp only [hs]
             refine ⟨by simp [Slice.set_opt]; scalar_tac, ?_⟩
             intro j hj
@@ -278,7 +278,7 @@ theorem compute_tile_grid_loop_spec
             · have hj_prev : j < count1.val := by scalar_tac
               simp [Slice.set_opt, List.getElem_set_ne (by omega : count1.val ≠ j)]
               exact (hprev1 j hj_prev).2
-          · have hs := SingularProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
+          · have hs := HolixProofs.Helpers.usize_saturating_add_one count1 (by scalar_tac)
             simp only [hs]
             refine ⟨by simp [Slice.set_opt]; scalar_tac, by simp [Slice.set_opt]; scalar_tac, hw, ?_, by simp [Slice.set_opt]; scalar_tac⟩
             intro j hj
@@ -434,7 +434,7 @@ theorem pack_needle_window_loop_spec
       step*
       · by_cases hgt : next > pdf.needle_budget.NEEDLE_MAX_WINDOW
         · simp_all
-        · have hs := SingularProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
+        · have hs := HolixProofs.Helpers.usize_saturating_add_one i1 (by scalar_tac)
           rw [hs]
           have h1024 : pdf.needle_budget.NEEDLE_MAX_WINDOW.val = 1024 := by
             unfold pdf.needle_budget.NEEDLE_MAX_WINDOW; rfl
@@ -510,4 +510,4 @@ theorem admit_extraction_none_disallowed
   simp only [h_none, h_dis, Bool.false_eq_true, ↓reduceIte]
   split_ifs <;> rfl
 
-end SingularProofs.Pdf
+end HolixProofs.Pdf

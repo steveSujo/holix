@@ -1,7 +1,7 @@
-import SingularSpec.AssetsAndSlices
-import SingularSpec.FoldedTokenProjections
+import HolixSpec.AssetsAndSlices
+import HolixSpec.FoldedTokenProjections
 
-namespace singular
+namespace holix
 
 structure ConceptNode where
   id : String
@@ -114,4 +114,4 @@ theorem opaque_exclusion (lattice : ConceptLattice)
   intro h_mem
   exact h_valid projId proj targetId role h_mem h_opaque
 
-end singular
+end holix

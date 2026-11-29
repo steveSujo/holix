@@ -2,7 +2,7 @@
 set -euo pipefail
 
 export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/home/stevesp/aeneas/bin:/home/stevesp/aeneas/charon/bin:$PATH"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/singular-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/holix-target}"
 export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-2}"
 
 MODE="${1:-dev}"
@@ -35,10 +35,10 @@ run_rust() {
 }
 
 run_lean_specs() {
-  local target="${1:-SingularSpec}"
+  local target="${1:-HolixSpec}"
   echo "[Lean] Building $target (--wfail) and checking zero sorry/admit..."
   (cd "$REPO_ROOT/formal" && lake build "$target" --wfail)
-  if grep -rnE '\b(sorry|admit)\b' "$REPO_ROOT/formal/SingularSpec" "$REPO_ROOT/formal/SingularProofs"; then
+  if grep -rnE '\b(sorry|admit)\b' "$REPO_ROOT/formal/HolixSpec" "$REPO_ROOT/formal/HolixProofs"; then
     echo "ERROR: Found sorry or admit in formal specs or proofs." >&2
     exit 1
   fi
@@ -56,14 +56,14 @@ sync_if_changed() {
 }
 
 run_aeneas() {
-  echo "[Charon] Extracting LLBC for singular-core-verified..."
-  (cd "$REPO_ROOT/crates/singular-core-verified" && charon cargo --preset=aeneas)
+  echo "[Charon] Extracting LLBC for holix-core-verified..."
+  (cd "$REPO_ROOT/crates/holix-core-verified" && charon cargo --preset=aeneas)
 
   STAGE_DIR="$(mktemp -d)"
   echo "[Aeneas] Translating LLBC to staging dir..."
-  aeneas -backend lean -split-files -dest "$STAGE_DIR" "$REPO_ROOT/crates/singular-core-verified/singular_core_verified.llbc"
+  aeneas -backend lean -split-files -dest "$STAGE_DIR" "$REPO_ROOT/crates/holix-core-verified/holix_core_verified.llbc"
 
-  local gen_dir="$REPO_ROOT/formal/SingularGenerated/SingularCoreVerified"
+  local gen_dir="$REPO_ROOT/formal/HolixGenerated/HolixCoreVerified"
   mkdir -p "$gen_dir"
   sync_if_changed "$STAGE_DIR/Types.lean" "$gen_dir/Types.lean"
   sync_if_changed "$STAGE_DIR/Funs.lean" "$gen_dir/Funs.lean"
@@ -71,12 +71,12 @@ run_aeneas() {
   if [[ ! -f "$gen_dir/FunsExternal.lean" ]]; then
     cp -f "$gen_dir/FunsExternal_Template.lean" "$gen_dir/FunsExternal.lean"
   fi
-  if [[ ! -f "$REPO_ROOT/formal/SingularGenerated/SingularCoreVerified.lean" ]]; then
-    printf 'import SingularCoreVerified.Types\nimport SingularCoreVerified.Funs\n' > "$REPO_ROOT/formal/SingularGenerated/SingularCoreVerified.lean"
+  if [[ ! -f "$REPO_ROOT/formal/HolixGenerated/HolixCoreVerified.lean" ]]; then
+    printf 'import HolixCoreVerified.Types\nimport HolixCoreVerified.Funs\n' > "$REPO_ROOT/formal/HolixGenerated/HolixCoreVerified.lean"
   fi
 
-  echo "[Lean] Building SingularCoreVerified (--wfail)..."
-  (cd "$REPO_ROOT/formal" && lake build SingularCoreVerified --wfail)
+  echo "[Lean] Building HolixCoreVerified (--wfail)..."
+  (cd "$REPO_ROOT/formal" && lake build HolixCoreVerified --wfail)
 }
 
 run_kani() {
@@ -85,7 +85,7 @@ run_kani() {
   if [[ -n "$TARGET_CRATE" ]]; then
     kani_args=(-p "$TARGET_CRATE" "${kani_args[@]}")
   else
-    kani_args=(-p singular-rs -p singular-pdf-rs "${kani_args[@]}")
+    kani_args=(-p holix-rs -p holix-pdf-rs "${kani_args[@]}")
   fi
   if [[ -n "$TARGET_HARNESS" ]]; then
     kani_args+=(--harness "$TARGET_HARNESS")
@@ -102,11 +102,11 @@ case "$MODE" in
     ;;
   lean)
     check_toolchain_parity
-    run_lean_specs SingularSpec
-    run_lean_specs SingularProofs
+    run_lean_specs HolixSpec
+    run_lean_specs HolixProofs
     ;;
   aeneas)
-    TARGET_CRATE="singular-core-verified" run_rust
+    TARGET_CRATE="holix-core-verified" run_rust
     run_aeneas
     ;;
   kani)
@@ -115,13 +115,13 @@ case "$MODE" in
   dev)
     check_toolchain_parity
     run_rust
-    run_lean_specs SingularSpec
+    run_lean_specs HolixSpec
     ;;
   release)
     check_toolchain_parity
     run_rust
     run_aeneas
-    run_lean_specs SingularSpec
+    run_lean_specs HolixSpec
     (cd "$REPO_ROOT/formal" && lake build --wfail)
     run_kani
     echo "ALL RELEASE GATES PASSED."

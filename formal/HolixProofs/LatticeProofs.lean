@@ -1,13 +1,13 @@
 import Aeneas
-import SingularSpec.UnifiedConceptLattice
-import SingularCoreVerified.Types
-import SingularCoreVerified.Funs
+import HolixSpec.UnifiedConceptLattice
+import HolixCoreVerified.Types
+import HolixCoreVerified.Funs
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
-namespace SingularProofs.Lattice
+namespace HolixProofs.Lattice
 
-open singular_core_verified
+open holix_core_verified
 
 @[step]
 theorem validate_upward_edge_spec
@@ -59,4 +59,4 @@ theorem is_cross_document_intersection_no_panic
   | vis _ _ => simp [hm] at h
   | div => simp [hm] at h
 
-end SingularProofs.Lattice
+end HolixProofs.Lattice

@@ -2,7 +2,7 @@ import Aeneas
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result
 
-namespace SingularProofs.Helpers
+namespace HolixProofs.Helpers
 
 theorem usize_saturating_add_one (i : Std.Usize) (hi : i.val < UScalar.max UScalarTy.Usize) :
     (UScalar.saturating_add i 1#usize).val = i.val + 1 := by
@@ -25,4 +25,4 @@ theorem list_set_opt_some {α : Type _} (l : List α) (i : Nat) (v : α) :
 macro "step_aeneas" : tactic =>
   `(tactic| ((try simp only [lift, core.slice.Slice.get, core.slice.Slice.get_mut, Array.to_slice]); step*))
 
-end SingularProofs.Helpers
+end HolixProofs.Helpers
