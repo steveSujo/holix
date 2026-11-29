@@ -58,6 +58,23 @@ enum Commands {
         #[command(subcommand)]
         command: DmzCommands,
     },
+    /// Query the local index directly via SQLite FTS5 without starting MCP
+    Find {
+        /// Search query (pass "" to filter purely by prefix or tags)
+        query: String,
+        /// Optional URI prefix filter (e.g. src/ or crm/)
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Optional key=value asset tag filter (repeatable)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Maximum number of hits to return
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -213,7 +230,73 @@ fn main() {
                 }
             },
         },
+        Commands::Find {
+            query,
+            prefix,
+            tags,
+            json,
+            limit,
+        } => match run_find(&cli.db, &query, prefix.as_deref(), &tags, json, limit) {
+            Ok(out) => {
+                if !out.is_empty() {
+                    println!("{out}");
+                }
+            }
+            Err(e) => {
+                eprintln!("holix: find error: {e}");
+                std::process::exit(1);
+            }
+        },
     }
+}
+
+fn parse_tag_kv(raw: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(format!("invalid --tag '{raw}'; expected key=value"));
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(format!("invalid --tag '{raw}'; empty key"));
+    }
+    Ok((key.to_string(), v.trim().to_string()))
+}
+
+fn run_find(
+    db_path: &std::path::Path,
+    query: &str,
+    prefix: Option<&str>,
+    raw_tags: &[String],
+    json_out: bool,
+    limit: usize,
+) -> Result<String, String> {
+    let mut tag_map = std::collections::BTreeMap::new();
+    for raw in raw_tags {
+        let (k, v) = parse_tag_kv(raw)?;
+        tag_map.insert(k, v);
+    }
+    let hits = holix_rs::search_fts(db_path, query, prefix, &tag_map, limit)
+        .map_err(|e| format!("{e:?}"))?;
+    if json_out {
+        let rows: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "proj_id": h.proj_id,
+                    "asset_id": h.asset_id,
+                    "uri": h.uri,
+                    "label": h.label,
+                    "coord": h.coord,
+                    "tags": h.tags,
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({ "hits": rows, "count": rows.len() }).to_string());
+    }
+    let lines: Vec<String> = hits
+        .iter()
+        .map(|h| format!("{}#{} | {}", h.uri, h.proj_id, h.label))
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 fn validate_mount_dir(path: &std::path::Path) -> Result<String, String> {
@@ -246,5 +329,46 @@ mod tests {
     fn missing_mount_path_returns_err() {
         let err = validate_mount_dir(Path::new("no_such_mount_dir_v092")).unwrap_err();
         assert!(err.contains("does not exist"), "got: {err}");
+    }
+
+    #[test]
+    fn find_command_filters_prefix_and_tags_as_json() {
+        use std::collections::BTreeMap;
+        use holix_rs::ingest_bytes;
+        use holix_rs::persist::save_snapshot;
+
+        let base = std::env::temp_dir().join("holix_m11_find_cli_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let db_path = base.join(".holix").join("index.db");
+
+        let mut snap = IndexSnapshot::default();
+        let mut t1 = BTreeMap::new();
+        t1.insert("customer_id".to_string(), "cust-42".to_string());
+        ingest_bytes(
+            &mut snap,
+            "crm/cust-42/order.md".to_string(),
+            None,
+            "md",
+            b"# Order\nSKU-9001 gasket",
+            true,
+            t1,
+        )
+        .unwrap();
+        save_snapshot(&db_path, &snap).unwrap();
+
+        let out = super::run_find(
+            &db_path,
+            "SKU-9001",
+            Some("crm/"),
+            &["customer_id=cust-42".to_string()],
+            true,
+            10,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["hits"][0]["uri"], "crm/cust-42/order.md");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

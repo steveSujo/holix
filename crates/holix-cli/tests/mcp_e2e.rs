@@ -644,3 +644,83 @@ fn dual_mode_object_store_push_discover_and_hydrate() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn discover_filters_projections_by_asset_tags() {
+    use holix_rs::ingest_bytes;
+    use holix_rs::persist::{save_snapshot, IndexSnapshot};
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_m11_discover_tags_e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let db_path = base.join(".holix").join("index.db");
+
+    let mut snap = IndexSnapshot::default();
+    let mut tags_a = BTreeMap::new();
+    tags_a.insert("customer_id".to_string(), "cust-a".to_string());
+    tags_a.insert("doc_type".to_string(), "rfq".to_string());
+    ingest_bytes(
+        &mut snap,
+        "crm/cust-a/rfq.md".to_string(),
+        None,
+        "md",
+        b"# RFQ Alpha\nSteel brackets",
+        true,
+        tags_a,
+    )
+    .unwrap();
+
+    let mut tags_b = BTreeMap::new();
+    tags_b.insert("customer_id".to_string(), "cust-b".to_string());
+    tags_b.insert("doc_type".to_string(), "rfq".to_string());
+    ingest_bytes(
+        &mut snap,
+        "crm/cust-b/rfq.md".to_string(),
+        None,
+        "md",
+        b"# RFQ Beta\nSteel brackets",
+        true,
+        tags_b,
+    )
+    .unwrap();
+    save_snapshot(&db_path, &snap).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_discover",
+            "arguments": {
+                "query": "Steel brackets",
+                "tags": { "customer_id": "cust-b", "doc_type": "rfq" },
+                "max_token_budget": 128
+            }
+        }
+    });
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req}").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let line = String::from_utf8(output.stdout).unwrap();
+    let disc: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+    let payload: Value =
+        serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = payload["projections"].as_array().unwrap();
+    assert_eq!(projs.len(), 1);
+    assert_eq!(projs[0]["uri"], "crm/cust-b/rfq.md");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
