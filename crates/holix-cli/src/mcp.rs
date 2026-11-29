@@ -168,6 +168,23 @@ pub(crate) fn ingest_single_file_into_snapshot(
             })
             .map_err(|e| format!("{e:?}"))?;
         vec![proj_id]
+    } else if let Some(ext) = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "csv" | "xlsx" | "eml"))
+    {
+        holix_rs::ingest_bytes(
+            snap,
+            uri,
+            None,
+            &ext,
+            bytes,
+            false,
+            std::collections::BTreeMap::new(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        return Ok(());
     } else if file_path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
