@@ -1,17 +1,24 @@
 [package]
 name = "holix-cli"
+description = "CLI and MCP 2026-07-28 stdio server for the Holix context-folding engine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "holix"
 path = "src/main.rs"
 
 [dependencies]
-holix-core-verified = { path = "../holix-core-verified" }
-holix-pdf-rs = { path = "../holix-pdf-rs" }
-holix-rs = { path = "../holix-rs", features = ["sqlite", "csv-xlsx", "email"] }
+holix-core-verified = { version = "1.0.0", path = "../holix-core-verified" }
+holix-pdf-rs = { version = "1.0.0", path = "../holix-pdf-rs" }
+holix-rs = { version = "1.0.0", path = "../holix-rs", features = ["sqlite", "csv-xlsx", "email"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

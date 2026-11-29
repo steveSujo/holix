@@ -11,6 +11,12 @@ members = [
 version = "1.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+authors = ["Steve Sujo Pulikottil"]
+repository = "https://github.com/steveSujo/holix"
+homepage = "https://github.com/steveSujo/holix"
+readme = "README.md"
+keywords = ["mcp", "context-folding", "sqlite", "fts5", "formal-verification"]
+categories = ["command-line-utilities", "development-tools", "database-implementations"]
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(rust_analyzer)'] }
