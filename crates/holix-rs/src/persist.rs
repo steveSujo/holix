@@ -446,6 +446,13 @@ pub mod sqlite_db {
                  asset_id INTEGER,
                  summary TEXT NOT NULL,
                  evidence_csv TEXT NOT NULL
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS projections_fts USING fts5(
+                 proj_id UNINDEXED,
+                 asset_id UNINDEXED,
+                 label,
+                 uri,
+                 tokenize='unicode61'
              );",
         )
         .map_err(map_sql)?;
@@ -469,6 +476,18 @@ pub mod sqlite_db {
             "ALTER TABLE assets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projections_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        if fts_count == 0 {
+            let _ = conn.execute(
+                "INSERT INTO projections_fts (proj_id, asset_id, label, uri)
+                 SELECT p.proj_id, p.asset_id, p.label, a.uri
+                 FROM projections p
+                 JOIN assets a ON a.asset_id = p.asset_id",
+                [],
+            );
+        }
         Ok(conn)
     }
 
@@ -481,6 +500,7 @@ pub mod sqlite_db {
              DELETE FROM upward_edges;
              DELETE FROM concept_nodes;
              DELETE FROM folded_layers;
+             DELETE FROM projections_fts;
              DELETE FROM projections;
              DELETE FROM assets;
              DELETE FROM roots;",
@@ -512,6 +532,11 @@ pub mod sqlite_db {
         }
 
         for proj in snap.projections.values() {
+            let asset_uri = snap
+                .assets
+                .get(&proj.asset_id)
+                .map(|(a, _)| a.uri.as_str())
+                .unwrap_or("");
             tx.execute(
                 "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds, label) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -522,6 +547,16 @@ pub mod sqlite_db {
                     encode_coord(proj.coord),
                     encode_kinds(&proj.kinds),
                     proj.label,
+                ],
+            )
+            .map_err(map_sql)?;
+            tx.execute(
+                "INSERT INTO projections_fts (proj_id, asset_id, label, uri) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    i64::from(proj.id),
+                    i64::try_from(proj.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
+                    proj.label,
+                    asset_uri,
                 ],
             )
             .map_err(map_sql)?;
@@ -897,7 +932,156 @@ pub mod sqlite_db {
 
         Ok(snap)
     }
+
+    /// Lightweight hit returned by direct SQLite FTS5 or filtered asset search.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct FtsHit {
+        pub proj_id: u32,
+        pub asset_id: u64,
+        pub uri: String,
+        pub label: String,
+        pub coord: String,
+        pub tags: std::collections::BTreeMap<String, String>,
+    }
+
+    fn quote_fts5_query(raw: &str) -> String {
+        raw.split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|tok| {
+                let escaped = tok.replace('"', "\"\"");
+                format!("\"{escaped}\"*")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Queries `.holix/index.db` read-only via `projections_fts` (or falls back on empty query or
+    /// pre-M11 DBs) without loading `IndexSnapshot` into RAM. Applies `limit` after `prefix` and `tags`.
+    pub fn search_fts(
+        db_path: &Path,
+        query: &str,
+        prefix: Option<&str>,
+        tags: &std::collections::BTreeMap<String, String>,
+        limit: usize,
+    ) -> Result<Vec<FtsHit>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_path, flags).map_err(map_sql)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+
+        let has_fts: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projections_fts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        let has_tags = has_column(&conn, "assets", "tags_json")?;
+        let tags_expr = if has_tags { "a.tags_json" } else { "'{}'" };
+
+        let fts_query = quote_fts5_query(query);
+        let mut hits = Vec::new();
+
+        let push_row = |proj_id_i: i64,
+                        asset_id_i: i64,
+                        uri: String,
+                        label: String,
+                        coord: String,
+                        tags_json: String,
+                        hits: &mut Vec<FtsHit>|
+         -> Result<bool, PersistError> {
+            if let Some(pfx) = prefix {
+                if !uri.starts_with(pfx) {
+                    return Ok(true);
+                }
+            }
+            let row_tags = decode_tags_json(&tags_json)?;
+            if !tags.iter().all(|(k, v)| row_tags.get(k) == Some(v)) {
+                return Ok(true);
+            }
+            let proj_id = u32::try_from(proj_id_i)
+                .map_err(|_| PersistError::CorruptSchema("bad proj_id".into()))?;
+            let asset_id = u64::try_from(asset_id_i)
+                .map_err(|_| PersistError::CorruptSchema("bad asset_id".into()))?;
+            hits.push(FtsHit {
+                proj_id,
+                asset_id,
+                uri,
+                label,
+                coord,
+                tags: row_tags,
+            });
+            Ok(hits.len() < limit)
+        };
+
+        if !fts_query.is_empty() && has_fts {
+            let sql = format!(
+                "SELECT p.proj_id, p.asset_id, a.uri, p.label, p.coord, {tags_expr}
+                 FROM projections_fts f
+                 JOIN projections p ON p.proj_id = f.proj_id
+                 JOIN assets a ON a.asset_id = p.asset_id
+                 WHERE projections_fts MATCH ?1
+                 ORDER BY bm25(projections_fts), p.proj_id"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+            let mut rows = stmt.query(params![fts_query]).map_err(map_sql)?;
+            while let Some(row) = rows.next().map_err(map_sql)? {
+                let keep_going = push_row(
+                    row.get(0).map_err(map_sql)?,
+                    row.get(1).map_err(map_sql)?,
+                    row.get(2).map_err(map_sql)?,
+                    row.get(3).map_err(map_sql)?,
+                    row.get(4).map_err(map_sql)?,
+                    row.get(5).map_err(map_sql)?,
+                    &mut hits,
+                )?;
+                if !keep_going {
+                    break;
+                }
+            }
+        } else {
+            let needle = query.trim().to_ascii_lowercase();
+            let sql = format!(
+                "SELECT p.proj_id, p.asset_id, a.uri, p.label, p.coord, {tags_expr}
+                 FROM projections p
+                 JOIN assets a ON a.asset_id = p.asset_id
+                 ORDER BY p.proj_id"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+            let mut rows = stmt.query([]).map_err(map_sql)?;
+            while let Some(row) = rows.next().map_err(map_sql)? {
+                let uri: String = row.get(2).map_err(map_sql)?;
+                let label: String = row.get(3).map_err(map_sql)?;
+                if !needle.is_empty()
+                    && !label.to_ascii_lowercase().contains(&needle)
+                    && !uri.to_ascii_lowercase().contains(&needle)
+                {
+                    continue;
+                }
+                let keep_going = push_row(
+                    row.get(0).map_err(map_sql)?,
+                    row.get(1).map_err(map_sql)?,
+                    uri,
+                    label,
+                    row.get(4).map_err(map_sql)?,
+                    row.get(5).map_err(map_sql)?,
+                    &mut hits,
+                )?;
+                if !keep_going {
+                    break;
+                }
+            }
+        }
+
+        Ok(hits)
+    }
 }
+
+#[cfg(feature = "sqlite")]
+pub use sqlite_db::{search_fts, FtsHit};
 
 /// Saves `IndexSnapshot` to `path` (using SQLite when `sqlite` feature is active).
 pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistError> {
@@ -1162,5 +1346,101 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
 
         assert_eq!(loaded.assets, snap.assets);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn fts5_search_queries_without_loading_full_snapshot() {
+        use std::collections::BTreeMap;
+
+        let mut snap = IndexSnapshot::default();
+        let mut tags1 = BTreeMap::new();
+        tags1.insert("doc_type".to_string(), "rfq".to_string());
+        tags1.insert("customer_id".to_string(), "cust-1".to_string());
+
+        let mut tags2 = BTreeMap::new();
+        tags2.insert("doc_type".to_string(), "invoice".to_string());
+        tags2.insert("customer_id".to_string(), "cust-2".to_string());
+
+        snap.assets.insert(
+            1,
+            (
+                AssetRecord {
+                    asset_id: 1,
+                    modality: Modality::Text,
+                    payload_len: 32,
+                    uri: "crm/rfq/TASK-M11-001.yml".to_string(),
+                    mtime_ms: 0,
+                    locator: None,
+                    immutable: true,
+                    tags: tags1,
+                },
+                1,
+            ),
+        );
+        snap.assets.insert(
+            2,
+            (
+                AssetRecord {
+                    asset_id: 2,
+                    modality: Modality::Text,
+                    payload_len: 32,
+                    uri: "crm/inv/SKU-1042.md".to_string(),
+                    mtime_ms: 0,
+                    locator: None,
+                    immutable: true,
+                    tags: tags2,
+                },
+                2,
+            ),
+        );
+        snap.projections.insert(
+            10,
+            FoldedProjection {
+                id: 10,
+                asset_id: 1,
+                modality: Modality::Text,
+                extractor_id: 1,
+                coord: Coordinate::TextRange {
+                    start_char: 0,
+                    end_char: 20,
+                },
+                layer_tokens: vec![4],
+                kinds: vec![TokenKind::Semantic],
+                label: "TASK-M11-001: SQLite FTS5 index".to_string(),
+            },
+        );
+        snap.projections.insert(
+            11,
+            FoldedProjection {
+                id: 11,
+                asset_id: 2,
+                modality: Modality::Text,
+                extractor_id: 1,
+                coord: Coordinate::TextRange {
+                    start_char: 0,
+                    end_char: 20,
+                },
+                layer_tokens: vec![4],
+                kinds: vec![TokenKind::Semantic],
+                label: "SKU-1042: Steel bolt".to_string(),
+            },
+        );
+
+        let tmp = std::env::temp_dir().join("holix_m11_fts5_test.db");
+        let _ = std::fs::remove_file(&tmp);
+        save_snapshot(&tmp, &snap).unwrap();
+
+        let hits = super::search_fts(&tmp, "TASK-M11-001", None, &BTreeMap::new(), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].proj_id, 10);
+
+        let mut filter = BTreeMap::new();
+        filter.insert("doc_type".to_string(), "invoice".to_string());
+        let empty_q = super::search_fts(&tmp, "", Some("crm/inv/"), &filter, 1).unwrap();
+        assert_eq!(empty_q.len(), 1);
+        assert_eq!(empty_q[0].proj_id, 11);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

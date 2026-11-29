@@ -11,6 +11,8 @@ pub use hydrate::{
     DEFAULT_MAX_HYDRATE_BYTES,
 };
 pub use ingest::ingest_bytes;
+#[cfg(feature = "sqlite")]
+pub use persist::{search_fts, FtsHit};
 use holix_core_verified::retrieval::RetrievalQueryCore;
 
 use crate::blackboard::{retrieve_context, Blackboard, RetrievalBundle};
