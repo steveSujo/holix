@@ -739,17 +739,33 @@ pub(crate) fn handle_federated_tool_call(
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing path".to_string())?;
+            let no_semantic = args
+                .get("no_semantic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             fed.local.ensure_loaded()?;
             let db_path = fed.local.db_path.clone();
+            let old_proj_ids: Vec<u32> = fed.local.cache.snap.projections.keys().copied().collect();
             let (ingested, skipped) =
                 ingest_path_into_snapshot(&mut fed.local.cache.snap, Path::new(target))?;
             save_snapshot(&db_path, &fed.local.cache.snap).map_err(|e| format!("{e:?}"))?;
             fed.local.cache.refresh_after_save(&db_path)?;
+            let vectors = if no_semantic {
+                0
+            } else {
+                let removed: Vec<u32> = old_proj_ids
+                    .into_iter()
+                    .filter(|pid| !fed.local.cache.snap.projections.contains_key(pid))
+                    .collect();
+                crate::sync_router_from_snapshot(&db_path, &fed.local.cache.snap, &removed, false)?
+                    .1
+            };
             Ok(json!({
                 "ingested": ingested,
                 "skipped": skipped,
                 "assets": fed.local.cache.snap.assets.len(),
                 "projections": fed.local.cache.snap.projections.len(),
+                "vectors": vectors,
             }))
         }
         "holix_discover" => {
@@ -1832,28 +1848,29 @@ fn tools_list_json() -> Value {
         "tools": [
             {
                 "name": "holix_ingest",
-                "description": "Ingest a file or directory into .holix/index.db",
+                "description": "Ingest a file or directory into .holix/index.db and sync .holix/router.vdb",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "File or directory path to ingest" }
+                        "path": { "type": "string", "description": "File or directory path to ingest" },
+                        "no_semantic": { "type": "boolean", "description": "Skip updating .holix/router.vdb semantic vectors during ingest" }
                     },
                     "required": ["path"]
                 }
             },
             {
                 "name": "holix_discover",
-                "description": "Context-lean discovery over Fold Layer 1 without raw hydration",
+                "description": "Context-lean hybrid lexical + semantic discovery over Fold Layer 1 without raw hydration",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Optional case-insensitive substring filter over asset URI and projection label" },
+                        "query": { "type": "string", "description": "Optional query over asset URI, projection label, and .holix/router.vdb semantic vectors" },
                         "max_token_budget": { "type": "integer", "minimum": 1, "description": "Maximum token budget for packed Fold Layer 1 results (default 512)" },
                         "asset_id": { "type": "integer", "minimum": 1, "description": "Optional asset_id filter" },
                         "repo": { "type": "string", "description": "Optional repository alias ('local' or mounted repo alias)" },
                         "include_mounts": { "type": "boolean", "description": "When true, search 'local' and all mounted repositories within max_token_budget" },
                         "ref": { "type": "string", "description": "Optional holix:// URI reference to route and filter" },
-                        "tags": { "type": "object", "description": "Optional key-value asset tag filter (e.g. {\"customer_id\": \"cust-77\"})" },
+                        "tags": { "type": "object", "description": "Optional key-value asset tag filter (e.g. {\"project\": \"core\", \"doc_type\": \"spec\"})" },
                         "expand_hops": { "type": "integer", "minimum": 0, "maximum": 1, "description": "Optional 1-hop semantic_edges expansion (0 or 1)" }
                     },
                     "required": []

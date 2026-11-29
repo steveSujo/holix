@@ -564,12 +564,12 @@ fn dual_mode_object_store_push_discover_and_hydrate() {
     std::fs::create_dir_all(&base).unwrap();
     let db_path = base.join(".holix").join("index.db");
 
-    let logical_uri = "crm/cust-77/agreement.md".to_string();
-    let locator = "s3://holix-crm/sha256-9f86d081".to_string();
-    let payload = b"# Enterprise Agreement\nRenewal clause: 24 months SLA.\n";
+    let logical_uri = "workspace/core/agreement.md".to_string();
+    let locator = "s3://holix-store/sha256-9f86d081".to_string();
+    let payload = b"# Service Spec\nRenewal clause: 24 months SLA.\n";
     let mut tags = BTreeMap::new();
-    tags.insert("customer_id".to_string(), "cust-77".to_string());
-    tags.insert("doc_type".to_string(), "agreement".to_string());
+    tags.insert("project".to_string(), "core".to_string());
+    tags.insert("doc_type".to_string(), "spec".to_string());
 
     let mut snap = IndexSnapshot::default();
     let aid = ingest_bytes(
@@ -620,7 +620,7 @@ fn dual_mode_object_store_push_discover_and_hydrate() {
     assert!(projs[0]["ref"]
         .as_str()
         .unwrap()
-        .starts_with("holix://local/crm/cust-77/agreement.md#b:"));
+        .starts_with("holix://local/workspace/core/agreement.md#b:"));
 
     // Re-open snapshot read-only and hydrate from in-memory ObjectStoreSource via BlobSource.
     let loaded = load_snapshot_readonly(&db_path).unwrap();
@@ -658,28 +658,28 @@ fn discover_filters_projections_by_asset_tags() {
 
     let mut snap = IndexSnapshot::default();
     let mut tags_a = BTreeMap::new();
-    tags_a.insert("customer_id".to_string(), "cust-a".to_string());
-    tags_a.insert("doc_type".to_string(), "rfq".to_string());
+    tags_a.insert("project".to_string(), "alpha".to_string());
+    tags_a.insert("doc_type".to_string(), "spec".to_string());
     ingest_bytes(
         &mut snap,
-        "crm/cust-a/rfq.md".to_string(),
+        "workspace/alpha/spec.md".to_string(),
         None,
         "md",
-        b"# RFQ Alpha\nSteel brackets",
+        b"# Spec Alpha\nSteel brackets",
         true,
         tags_a,
     )
     .unwrap();
 
     let mut tags_b = BTreeMap::new();
-    tags_b.insert("customer_id".to_string(), "cust-b".to_string());
-    tags_b.insert("doc_type".to_string(), "rfq".to_string());
+    tags_b.insert("project".to_string(), "beta".to_string());
+    tags_b.insert("doc_type".to_string(), "spec".to_string());
     ingest_bytes(
         &mut snap,
-        "crm/cust-b/rfq.md".to_string(),
+        "workspace/beta/spec.md".to_string(),
         None,
         "md",
-        b"# RFQ Beta\nSteel brackets",
+        b"# Spec Beta\nSteel brackets",
         true,
         tags_b,
     )
@@ -695,7 +695,7 @@ fn discover_filters_projections_by_asset_tags() {
             "name": "holix_discover",
             "arguments": {
                 "query": "Steel brackets",
-                "tags": { "customer_id": "cust-b", "doc_type": "rfq" },
+                "tags": { "project": "beta", "doc_type": "spec" },
                 "max_token_budget": 128
             }
         }
@@ -720,7 +720,7 @@ fn discover_filters_projections_by_asset_tags() {
         serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let projs = payload["projections"].as_array().unwrap();
     assert_eq!(projs.len(), 1);
-    assert_eq!(projs[0]["uri"], "crm/cust-b/rfq.md");
+    assert_eq!(projs[0]["uri"], "workspace/beta/spec.md");
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -730,7 +730,7 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     let base = std::env::temp_dir().join(format!("holix_niah_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let local_dir = base.join("local");
-    let mount_dir = base.join("mount_crm");
+    let mount_dir = base.join("mount_docs");
     std::fs::create_dir_all(local_dir.join(".holix")).unwrap();
     std::fs::create_dir_all(mount_dir.join(".holix")).unwrap();
 
@@ -780,16 +780,10 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         .status()
         .unwrap()
         .success());
-    assert!(Command::new(bin)
-        .arg("reindex")
-        .current_dir(&local_dir)
-        .status()
-        .unwrap()
-        .success());
 
-    // Mount mount_crm into local_dir via `holix mount`
+    // Mount mount_docs into local_dir via `holix mount`
     assert!(Command::new(bin)
-        .args(["mount", "crm", mount_dir.to_str().unwrap()])
+        .args(["mount", "docs", mount_dir.to_str().unwrap()])
         .current_dir(&local_dir)
         .status()
         .unwrap()
@@ -891,7 +885,7 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         "params": {
             "name": "holix_hydrate",
             "arguments": {
-                "ref": "holix://crm/addendum.md#b:0-10",
+                "ref": "holix://docs/addendum.md#b:0-10",
                 "discovery_mode": false
             }
         }

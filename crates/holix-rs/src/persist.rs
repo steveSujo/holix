@@ -1711,8 +1711,8 @@ mod tests {
     fn migrates_and_round_trips_locator_immutable_and_tags() {
         let mut snap = IndexSnapshot::default();
         let mut tags = std::collections::BTreeMap::new();
-        tags.insert("customer_id".to_string(), "cust-42".to_string());
-        tags.insert("doc_type".to_string(), "invoice".to_string());
+        tags.insert("project".to_string(), "alpha".to_string());
+        tags.insert("doc_type".to_string(), "spec".to_string());
 
         snap.assets.insert(
             5,
@@ -1747,12 +1747,12 @@ mod tests {
 
         let mut snap = IndexSnapshot::default();
         let mut tags1 = BTreeMap::new();
-        tags1.insert("doc_type".to_string(), "rfq".to_string());
-        tags1.insert("customer_id".to_string(), "cust-1".to_string());
+        tags1.insert("doc_type".to_string(), "task".to_string());
+        tags1.insert("project".to_string(), "core".to_string());
 
         let mut tags2 = BTreeMap::new();
-        tags2.insert("doc_type".to_string(), "invoice".to_string());
-        tags2.insert("customer_id".to_string(), "cust-2".to_string());
+        tags2.insert("doc_type".to_string(), "advisory".to_string());
+        tags2.insert("project".to_string(), "sec".to_string());
 
         snap.assets.insert(
             1,
@@ -1761,7 +1761,7 @@ mod tests {
                     asset_id: 1,
                     modality: Modality::Text,
                     payload_len: 32,
-                    uri: "crm/rfq/TASK-M11-001.yml".to_string(),
+                    uri: "workspace/tasks/TASK-M11-001.yml".to_string(),
                     mtime_ms: 0,
                     locator: None,
                     immutable: true,
@@ -1777,7 +1777,7 @@ mod tests {
                     asset_id: 2,
                     modality: Modality::Text,
                     payload_len: 32,
-                    uri: "crm/inv/SKU-1042.md".to_string(),
+                    uri: "workspace/sec/CVE-2026-1042.md".to_string(),
                     mtime_ms: 0,
                     locator: None,
                     immutable: true,
@@ -1815,7 +1815,7 @@ mod tests {
                 },
                 layer_tokens: vec![4],
                 kinds: vec![TokenKind::Semantic],
-                label: "SKU-1042: Steel bolt".to_string(),
+                label: "CVE-2026-1042: Bounds check".to_string(),
             },
         );
 
@@ -1828,8 +1828,8 @@ mod tests {
         assert_eq!(hits[0].proj_id, 10);
 
         let mut filter = BTreeMap::new();
-        filter.insert("doc_type".to_string(), "invoice".to_string());
-        let empty_q = super::search_fts(&tmp, "", Some("crm/inv/"), &filter, 1).unwrap();
+        filter.insert("doc_type".to_string(), "advisory".to_string());
+        let empty_q = super::search_fts(&tmp, "", Some("workspace/sec/"), &filter, 1).unwrap();
         assert_eq!(empty_q.len(), 1);
         assert_eq!(empty_q[0].proj_id, 11);
 

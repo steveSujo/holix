@@ -150,7 +150,7 @@ fn block_tf(sentences: &[&str]) -> HashMap<String, usize> {
     tf
 }
 
-/// Extracts pinned entity anchors (SKU/RFQ/TASK IDs, dates, currency amounts, UUID-like tokens).
+/// Extracts pinned entity anchors (generic `[A-Z]{2,8}-[A-Za-z0-9-]+` IDs, dates, currency amounts, versions).
 pub fn extract_pinned_entities(text: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -177,12 +177,20 @@ pub fn extract_pinned_entities(text: &str) -> Vec<String> {
                 && tok.as_bytes()[4] == b'-'
                 && tok.as_bytes()[7] == b'-'
                 && tok.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
-            let is_prefixed_id = tok.contains('-')
-                && tok.chars().any(|c| c.is_ascii_uppercase())
-                && tok.chars().any(|c| c.is_ascii_digit())
-                && tok
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let is_prefixed_id = tok
+                .split_once('-')
+                .is_some_and(|(prefix, suffix)| {
+                    (2..=8).contains(&prefix.len())
+                        && prefix
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                        && prefix.bytes().any(|b| b.is_ascii_uppercase())
+                        && !suffix.is_empty()
+                        && suffix.chars().any(|c| c.is_ascii_digit())
+                        && suffix
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                });
             let is_version = tok.starts_with('v')
                 && tok.len() >= 4
                 && tok.contains('.')

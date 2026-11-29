@@ -1314,12 +1314,12 @@ stories:
 
         let mut snap = IndexSnapshot::default();
         let mut tags = BTreeMap::new();
-        tags.insert("customer_id".to_string(), "cust-99".to_string());
+        tags.insert("project".to_string(), "core".to_string());
 
         let aid1 = super::ingest_bytes(
             &mut snap,
-            "crm/cust-99/note.md".to_string(),
-            Some("s3://crm/v1".to_string()),
+            "workspace/core/note.md".to_string(),
+            Some("s3://workspace/v1".to_string()),
             "md",
             b"# First\nHello",
             true,
@@ -1327,14 +1327,17 @@ stories:
         )
         .unwrap();
         assert_eq!(snap.assets.len(), 1);
-        assert_eq!(snap.assets[&aid1].0.locator.as_deref(), Some("s3://crm/v1"));
+        assert_eq!(
+            snap.assets[&aid1].0.locator.as_deref(),
+            Some("s3://workspace/v1")
+        );
         assert!(snap.assets[&aid1].0.immutable);
         assert_eq!(snap.assets[&aid1].0.tags, tags);
 
         let aid2 = super::ingest_bytes(
             &mut snap,
-            "crm/cust-99/note.md".to_string(),
-            Some("s3://crm/v2".to_string()),
+            "workspace/core/note.md".to_string(),
+            Some("s3://workspace/v2".to_string()),
             "md",
             b"# Updated\nWorld",
             true,
@@ -1343,6 +1346,9 @@ stories:
         .unwrap();
         assert_eq!(aid1, aid2);
         assert_eq!(snap.assets.len(), 1);
-        assert_eq!(snap.assets[&aid2].0.locator.as_deref(), Some("s3://crm/v2"));
+        assert_eq!(
+            snap.assets[&aid2].0.locator.as_deref(),
+            Some("s3://workspace/v2")
+        );
     }
 }

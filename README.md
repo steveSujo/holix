@@ -5,7 +5,7 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Verified: Lean 4 + Kani](https://img.shields.io/badge/verified-Lean%204%20%2B%20Kani-success.svg)](formal/)
 
-`holix` (Holographic + Index) is a local-first, formally verified context-folding engine and MCP server written in Rust. Raw source files stay on disk or in object storage behind an event horizon so that agents only see bounded projections until they explicitly hydrate a byte span.
+`holix` (Holographic + Index) is a local-first context-folding engine and semantic memory MCP server in Rust for code, prose, tables, email, and PDFs, backed by SQLite FTS5, Orion HNSW, and Lean 4/Kani proofs. Raw source files stay on disk or in object storage behind an event horizon so that agents only see bounded projections until they explicitly hydrate a byte span.
 
 ## Core Problem
 
@@ -51,12 +51,12 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
     let payload = b"# Agreement\n\nClause 4: Net 30 payment terms.\n";
     let mut snap = IndexSnapshot::default();
     let mut tags = BTreeMap::new();
-    tags.insert("customer_id".into(), "cust-77".into());
+    tags.insert("project".into(), "core".into());
 
     let asset_id = ingest_bytes(
         &mut snap,
-        "crm/cust-77/agreement.md".into(),
-        Some("s3://crm/cust-77/agreement.md".into()),
+        "workspace/core/agreement.md".into(),
+        Some("s3://workspace/core/agreement.md".into()),
         "md",
         payload,
         true,
@@ -143,7 +143,7 @@ Example output:
 
 ## Needle-in-a-Haystack Benchmark
 
-The benchmark measures end-to-end discovery, exact span hydration, and drifted-anchor self-healing across a `168,287`-token corpus built from `40` noisy local Markdown decoys alongside planted needles in local `.csv`, local `.eml` (with a base64 PDF attachment), and a mounted `.md` repository (`crm`). Each query enforces `max_token_budget = 128` with `include_mounts = true`, then hydrates the matched `holix://` span and verifies recovery after prepending `20` lines to the mounted file.
+The benchmark measures end-to-end discovery, exact span hydration, and drifted-anchor self-healing across a `168,287`-token corpus built from `40` noisy local Markdown decoys alongside planted needles in local `.csv`, local `.eml` (with a base64 PDF attachment), and a mounted `.md` repository (`docs`). Each query enforces `max_token_budget = 128` with `include_mounts = true`, then hydrates the matched `holix://` span and verifies recovery after prepending `20` lines to the mounted file.
 
 | Metric | Measured Value (`--release`) |
 | :--- | :--- |
@@ -153,7 +153,7 @@ The benchmark measures end-to-end discovery, exact span hydration, and drifted-a
 | Total `holix` tokens (`discover + hydrate`) | `161` (`99.90%` reduction) |
 | `Recall@128` (local + mounted) | `3 / 3` (`100%`) |
 | Total latency (6 stdio MCP `holix serve` round-trips) | `884 ms` |
-| Drifted-anchor self-heal | Pass (`holix://crm/addendum.md#b:0-10`) |
+| Drifted-anchor self-heal | Pass (`holix://docs/addendum.md#b:0-10`) |
 
 Reproduce the live release benchmark locally:
 

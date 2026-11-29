@@ -1,6 +1,6 @@
 [package]
 name = "holix-rs"
-description = "Pluggable context-folding index runtime with SQLite WAL/FTS5 persistence, BlobSource hydration, and AST/CSV/XLSX/EML slicers."
+description = "Local-first context-folding index runtime with SQLite WAL/FTS5 persistence, Orion HNSW semantic routing, BlobSource hydration, and AST/CSV/XLSX/EML slicers."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = []
+default = ["sqlite", "semantic"]
 sqlite = ["dep:rusqlite"]
 csv-xlsx = ["dep:calamine"]
 email = []
@@ -25,8 +25,8 @@ tree-sitter-ast = [
 ]
 
 [dependencies]
-holix-core-verified = { version = "1.2.0", path = "../holix-core-verified" }
-holix-pdf-rs = { version = "1.2.0", path = "../holix-pdf-rs" }
+holix-core-verified = { version = "1.3.0", path = "../holix-core-verified" }
+holix-pdf-rs = { version = "1.3.0", path = "../holix-pdf-rs" }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 calamine = { version = "0.38", optional = true }
 orion-vdb = { version = "0.3.0", optional = true }

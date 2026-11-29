@@ -27,10 +27,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Index a file or directory into .holix/index.db
+    /// Index a file or directory into .holix/index.db and sync .holix/router.vdb
     Ingest {
         /// File or directory path to ingest
         path: PathBuf,
+        /// Skip updating .holix/router.vdb semantic vectors during ingest
+        #[arg(long)]
+        no_semantic: bool,
     },
     /// Run the MCP stdio server (JSON-RPC 2.0)
     Serve,
@@ -62,7 +65,7 @@ enum Commands {
     Find {
         /// Search query (pass "" to filter purely by prefix or tags)
         query: String,
-        /// Optional URI prefix filter (e.g. src/ or crm/)
+        /// Optional URI prefix filter (e.g. src/ or docs/)
         #[arg(long)]
         prefix: Option<String>,
         /// Optional key=value asset tag filter (repeatable)
@@ -91,7 +94,7 @@ enum DmzCommands {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Ingest { path } => {
+        Commands::Ingest { path, no_semantic } => {
             let mut snap = if cli.db.exists() {
                 load_snapshot(&cli.db).unwrap_or_else(|e| {
                     eprintln!("holix: failed to load {}: {e:?}", cli.db.display());
@@ -100,14 +103,30 @@ fn main() {
             } else {
                 IndexSnapshot::default()
             };
+            let old_proj_ids: Vec<u32> = snap.projections.keys().copied().collect();
             match mcp::ingest_path_into_snapshot(&mut snap, &path) {
                 Ok((ingested, skipped)) => {
                     if let Err(e) = save_snapshot(&cli.db, &snap) {
                         eprintln!("holix: failed to save {}: {e:?}", cli.db.display());
                         std::process::exit(1);
                     }
+                    let vectors = if no_semantic {
+                        0
+                    } else {
+                        let removed: Vec<u32> = old_proj_ids
+                            .into_iter()
+                            .filter(|pid| !snap.projections.contains_key(pid))
+                            .collect();
+                        match sync_router_from_snapshot(&cli.db, &snap, &removed, false) {
+                            Ok((_, count)) => count,
+                            Err(e) => {
+                                eprintln!("holix: failed to sync router.vdb: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    };
                     println!(
-                        "holix: ingested={ingested} skipped={skipped} assets={} projections={}",
+                        "holix: ingested={ingested} skipped={skipped} assets={} projections={} vectors={vectors}",
                         snap.assets.len(),
                         snap.projections.len()
                     );
@@ -261,16 +280,27 @@ fn main() {
     }
 }
 
-fn run_reindex(db_path: &std::path::Path) -> Result<(PathBuf, usize), String> {
-    use holix_rs::semantic::{Embedder, FeatureHashEmbedder, OrionRouter, SemanticId, SemanticKind, VectorRouter};
-    let snap = load_snapshot_readonly(db_path).map_err(|e| format!("{e:?}"))?;
+pub(crate) fn sync_router_from_snapshot(
+    db_path: &std::path::Path,
+    snap: &IndexSnapshot,
+    removed_proj_ids: &[u32],
+    clean: bool,
+) -> Result<(PathBuf, usize), String> {
+    use holix_rs::semantic::{
+        Embedder, FeatureHashEmbedder, OrionRouter, SemanticId, SemanticKind, VectorRouter,
+    };
     let vdb_path = db_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("router.vdb");
-    let _ = std::fs::remove_file(&vdb_path);
-    let _ = std::fs::remove_file(format!("{}.delta", vdb_path.display()));
+    if clean {
+        let _ = std::fs::remove_file(&vdb_path);
+        let _ = std::fs::remove_file(format!("{}.delta", vdb_path.display()));
+    }
     let mut router = OrionRouter::open(&vdb_path).map_err(|e| e.to_string())?;
+    for &pid in removed_proj_ids {
+        let _ = router.delete(SemanticId::new(SemanticKind::Fold, u64::from(pid)));
+    }
     let embedder = FeatureHashEmbedder;
     let mut count = 0usize;
     for (&pid, proj) in &snap.projections {
@@ -282,6 +312,11 @@ fn run_reindex(db_path: &std::path::Path) -> Result<(PathBuf, usize), String> {
         }
     }
     Ok((vdb_path, count))
+}
+
+fn run_reindex(db_path: &std::path::Path) -> Result<(PathBuf, usize), String> {
+    let snap = load_snapshot_readonly(db_path).map_err(|e| format!("{e:?}"))?;
+    sync_router_from_snapshot(db_path, &snap, &[], true)
 }
 
 fn parse_tag_kv(raw: &str) -> Result<(String, String), String> {
@@ -377,13 +412,13 @@ mod tests {
 
         let mut snap = IndexSnapshot::default();
         let mut t1 = BTreeMap::new();
-        t1.insert("customer_id".to_string(), "cust-42".to_string());
+        t1.insert("project".to_string(), "alpha".to_string());
         ingest_bytes(
             &mut snap,
-            "crm/cust-42/order.md".to_string(),
+            "workspace/alpha/spec.md".to_string(),
             None,
             "md",
-            b"# Order\nSKU-9001 gasket",
+            b"# Spec\nTASK-9001 details",
             true,
             t1,
         )
@@ -392,16 +427,16 @@ mod tests {
 
         let out = super::run_find(
             &db_path,
-            "SKU-9001",
-            Some("crm/"),
-            &["customer_id=cust-42".to_string()],
+            "TASK-9001",
+            Some("workspace/"),
+            &["project=alpha".to_string()],
             true,
             10,
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["count"], 1);
-        assert_eq!(v["hits"][0]["uri"], "crm/cust-42/order.md");
+        assert_eq!(v["hits"][0]["uri"], "workspace/alpha/spec.md");
 
         let _ = std::fs::remove_dir_all(&base);
     }
