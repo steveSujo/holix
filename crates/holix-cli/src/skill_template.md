@@ -20,7 +20,7 @@ Follow this order on any workspace or mounted dependency:
    - Pass `query` and a tight `max_token_budget` (`256` to `512`), plus optional `repo` or `include_mounts: true` to search mounted upstream crates and DMZ notes.
    - Returns `proj_id`, `repo`, `ref` (`holix://<repo>/<rel-path>#<anchor>`), `uri`, `coord`, `label`, `layers`, and compact `concepts` / `blackboard` notes.
 3. **Expand Context Within Budget (`holix_unfold`):**
-   - When `label` alone is insufficient, call `holix_unfold` with `query`, `ref`, or `asset_id` plus `requested_depth` (`1`, `2`, ...) and `max_token_budget`.
+   - When `label` alone is insufficient, call `holix_unfold` with `query`, `ref`, or `asset_id` plus `requested_depth` (`1`, `2`, ...) and `max_token_budget`. Depth `2` lazily attaches AST `control_flow` (guards, locks, error paths) without storing raw bodies in `index.db`.
 4. **Read Exact Spans (`holix_hydrate`):**
    - Hydrate using `ref: "holix://<repo>/<rel-path>#<anchor>"` (preferred across repos and self-heals on local edits) or `proj_id`.
    - Pass `discovery_mode: false` (`discovery_mode: true` fails closed with `DiscoveryModeBlocked`).

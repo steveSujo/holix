@@ -2,6 +2,17 @@
 
 All notable releases for `holix` follow Semantic Versioning 2.0.0.
 
+## [1.5.0] - 2026-11-30
+
+### Added
+- Offline-first `model2vec-rs` static embeddings (`feature = "model2vec"`, `quantize_int8`) with `holix model pull|list|use`, `--model` flag on `ingest` and `reindex`, and atomic staged Hugging Face weight downloads (`ureq` + `rustls`, `HF_ENDPOINT`, `HF_TOKEN`) in `holix-cli`.
+- Bundled `arborium-*` AST grammars (`ast-core`, `lang-c`, `lang-rust`, `lang-python`, `lang-typescript`, `ast-bundle`) with runtime `.holix/queries/<lang>.scm` and `~/.holix/queries/<lang>.scm` overrides and non-panicking malformed query fallback.
+- FTS5 camelCase/snake_case identifier splitting (`split_identifier_fts_text`) in `projections_fts`, lazy Depth-2 `control_flow` extraction in `holix_unfold`, and bottom-up `promote_concept_lattice` Rank 1/2/3 concept promotion skipping `TokenKind::OpaqueTransport`.
+
+### Changed
+- Enforced fail-closed `ingest` model mismatch errors with `holix reindex --model <name>` recovery hints and single-warning FTS5 fallback in `holix serve` when pinned model weights are absent locally.
+- Shared `is_model_complete` validation across `holix model pull`, `holix model list` (`ready`/`incomplete`), and `load_embedder_offline`.
+
 ## [1.4.0] - 2026-11-29
 
 ### Added

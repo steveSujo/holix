@@ -90,10 +90,12 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
 | :--- | :--- | :--- |
 | `holix-rs` | `sqlite` *(default)* | Enables SQLite WAL snapshot persistence and `FTS5` `projections_fts` search |
 | `holix-rs` | `semantic` *(default)* | Enables `orion-vdb` HNSW vector routing (`.holix/router.vdb`) and hybrid RRF discovery |
+| `holix-rs` | `model2vec` *(enabled in `holix-cli`)* | Offline `model2vec-rs` static embeddings (`quantize_int8`) with `FeatureHashEmbedder` / FTS5 fallback |
 | `holix-rs` | `pdf` *(enabled in `holix-cli`)* | Pure-Rust per-page PDF text extraction (`lopdf`), structural outline, and `#p:N` hydration |
-| `holix-rs` | `tree-sitter-ast` | Slices `.rs`, `.py`, and `.md` via Tree-sitter syntax trees |
+| `holix-rs` | `ast-bundle` *(enabled in `holix-cli`)* | Bundled `arborium-*` grammars (`lang-c`, `lang-rust`, `lang-python`, `lang-typescript`) and overridable `.scm` queries |
 | `holix-rs` | `csv-xlsx` | Slices `.csv` and `.xlsx` (`calamine`) into 50-row chunks with searchable header and cell previews |
 | `holix-rs` | `email` | Slices `.eml` headers (folded RFC 5322 lines) and text bodies while stubbing base64 MIME attachments |
+| `holix-cli` | `model2vec` *(default)* | Enables `holix model pull` (`ureq` + `rustls` atomic staged download) and local `model2vec-rs` inference |
 
 `holix-rs` with `--no-default-features` stays strictly zero-dependency.
 
@@ -102,7 +104,8 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
 - **Federated Mounts:** Upstream repositories mount read-only (`ro`) and a global Markdown DMZ repository mounts read-write (`rw`) through `~/.holix/registry.toml` and `.holix/mounts.toml`. Each mount keeps its own SQLite connection and namespace, which prevents asset ID collisions and `SQLITE_BUSY` contention.
 - **Portable `holix://` URIs:** References use `holix://<repo>/<rel-path>#<anchor>` with `#b:start-end`, `#p:page`, `#t:start-end`, `#symbol`, and `@concept/<label>` anchors. Path normalization strips Windows verbatim prefixes and matches relative paths across Windows and WSL2, with `stale_anchor` fallback when line offsets drift.
 - **Passive Delta Sync:** Reads run lazy `mtime_ms` and root checks on disk instead of spawning background daemons or `notify` watcher threads. Edits, new files, and deletions sync on the next MCP read, and `immutable == true` object-store assets skip filesystem `metadata` checks altogether.
-- **Sub-2 ms `FTS5` and Faceted Tag Filtering:** `projections_fts` indexes projection labels and asset URIs atomically inside SQLite transactions using quoted prefix queries (`"TASK-9042"*`) and key-value `tags` filters.
+- **Sub-2 ms `FTS5` and Faceted Tag Filtering:** `projections_fts` indexes projection labels, split camelCase/snake_case identifiers, and asset URIs atomically inside SQLite transactions using quoted prefix queries (`"TASK-9042"*`) and key-value `tags` filters.
+- **Lazy Depth-2 `control_flow` Unfold and `.scm` Overrides:** `holix_unfold` at `requested_depth >= 2` extracts branch guards, locks, and error-path labels lazily from disk without storing raw bodies in `index.db`, while `.holix/queries/<lang>.scm` and `~/.holix/queries/<lang>.scm` override bundled `arborium-*` queries without recompiling.
 - **Global DMZ Issue Tracking:** `holix dmz init <path>` scaffolds a Git-ready Markdown repository, and `holix_report` atomically writes YAML-frontmatter `.md` reports into an `rw` DMZ mount before indexing them locally. Writes to `ro` mounts fail closed with `ReadOnlyMountBlocked`.
 
 ## MCP Tools (`holix serve`)
@@ -121,7 +124,7 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
 
 ## CLI Reference and Quickstart
 
-**Prebuilt Binaries:** Download `v1.4.0` archives and `.sha256` checksums for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/steveSujo/holix/releases/latest).
+**Prebuilt Binaries:** Download `v1.5.0` archives and `.sha256` checksums for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/steveSujo/holix/releases/latest).
 
 Or install from crates.io:
 
@@ -137,8 +140,11 @@ cargo install --path crates/holix-cli --locked
 
 | Command | Action |
 | :--- | :--- |
-| `holix ingest . [--no-semantic]` | Slice and index the current repository into `.holix/index.db` and `.holix/router.vdb` |
-| `holix reindex` | Clean-rebuild `.holix/router.vdb` from the current `.holix/index.db` |
+| `holix ingest . [--model <name>] [--no-semantic]` | Slice and index the current repository into `.holix/index.db` and `.holix/router.vdb` (fails closed on pinned model mismatch) |
+| `holix reindex [--model <name>]` | Clean-rebuild `.holix/router.vdb` from `.holix/index.db` and update the pinned embedder manifest |
+| `holix model pull <name>` | Atomically download and validate `model2vec` weights into `~/.holix/models/` (`HF_ENDPOINT`, `HF_TOKEN` supported) |
+| `holix model list` | List built-in aliases (`base`, `code`, `retrieval`, `fast`, `hash`), cached models (`ready`/`incomplete`), and default |
+| `holix model use <name>` | Set `default_model` in `~/.holix/config.toml` |
 | `holix find <query> [--prefix <p>] [--tag k=v] [--json]` | Run one-shot `FTS5` + tag queries without starting MCP JSON-RPC |
 | `holix status` | Print indexed asset, projection, concept, edge, and blackboard counts |
 | `holix dmz init <dmz-path>` | Initialize a Git-ready DMZ Markdown repository |
@@ -193,10 +199,11 @@ cargo test --release -p holix-cli --test mcp_e2e niah_benchmark_measures_recall_
 
 ## External Benchmarks ([`holix-bench`](https://github.com/steveSujo/holix-bench))
 
-External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix` (`--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, and `AmazonScience/document-haystack` PDFs ([`results/v1.3.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md), [`results/v1.4.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.4.0.md)):
+External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix` (`--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, `AmazonScience/document-haystack` PDFs, and the sparse Linux kernel tree ([`results/v1.3.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md), [`results/v1.4.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.4.0.md), [`results/v1.5.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.5.0.md)):
 
 | Suite | Raw Input | Holix Tokens | Reduction | Recall | MCP Latency |
 | :--- | :--- | ---: | ---: | :---: | ---: |
+| [`linux_kernel` (`v1.5.0`)](https://github.com/steveSujo/holix-bench/blob/main/suites/linux_kernel/run.py) | `7,921,288` tokens (`3,119` files, `30.22 MB`, `161,835` projections) | `709` (`103` discover + `606` hydrate) | `99.991%` | `4/4` | `66,323.0 ms` |
 | [`mixed_workspace`](https://github.com/steveSujo/holix-bench/blob/main/suites/mixed_workspace/run.py) | `161,574` tokens (`.md`/`.csv`/`.eml` + mount) | `101` | `99.94%` | `3/3` | `534.2 ms` |
 | [`text_niah` (`32k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `32,902` tokens | `23` | `99.93%` | `1/1` | `89.7 ms` |
 | [`text_niah` (`65k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `65,674` tokens | `26` | `99.96%` | `1/1` | `88.9 ms` |
@@ -231,7 +238,7 @@ The WSL2 formal pipeline expects `elan`, `cargo-kani`, `charon`, and `aeneas` (d
 `holix` builds on several open-source projects and verification toolchains so that formal bounds stay decoupled from runtime I/O:
 
 - **Formal Verification:** [Charon](https://github.com/AeneasVerif/charon) and [Aeneas](https://github.com/AeneasVerif/aeneas) for Rust-to-Lean 4 extraction, [Lean 4](https://lean-lang.org/), and [Kani](https://github.com/model-checking/kani) for bounded model checking.
-- **Storage and Parsing:** [SQLite](https://www.sqlite.org/) (`FTS5` / WAL via `rusqlite`), [Tree-sitter](https://tree-sitter.github.io/), [`lopdf`](https://github.com/J-F-Liu/lopdf), [`calamine`](https://github.com/tafia/calamine), and [`orion-vdb`](https://github.com/steveSujo/orion).
+- **Storage and Parsing:** [SQLite](https://www.sqlite.org/) (`FTS5` / WAL via `rusqlite`), [Tree-sitter](https://tree-sitter.github.io/) / [`arborium`](https://github.com/bearcove/arborium), [`model2vec-rs`](https://github.com/MinishLab/model2vec-rs), [`lopdf`](https://github.com/J-F-Liu/lopdf), [`calamine`](https://github.com/tafia/calamine), and [`orion-vdb`](https://github.com/steveSujo/orion).
 - **Benchmarks:** [AmazonScience/document-haystack](https://github.com/AmazonScience/document-haystack) and Paul Graham's essays used in [`holix-bench`](https://github.com/steveSujo/holix-bench).
 
 Architecture, storage invariants, and verification gates were designed and reviewed by hand, while AI coding assistants handled scaffolding, test generation, and doc polish so that every core bound stays checked by Lean 4 (`0 sorry`), Kani, and E2E benchmarks.
