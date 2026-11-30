@@ -63,6 +63,7 @@ pub enum SemanticError {
     Vdb(VdbError),
     EmptyVector,
     DimensionMismatch { expected: usize, actual: usize },
+    ModelLoad(String),
 }
 
 impl From<VdbError> for SemanticError {
@@ -79,6 +80,7 @@ impl std::fmt::Display for SemanticError {
             Self::DimensionMismatch { expected, actual } => {
                 write!(f, "embedding dimension mismatch: expected {expected}, got {actual}")
             }
+            Self::ModelLoad(e) => write!(f, "model load error: {e}"),
         }
     }
 }
@@ -100,6 +102,10 @@ pub fn l2_normalize(vec: &[f32]) -> Result<Vec<f32>, SemanticError> {
 
 /// Model-agnostic embedding provider; outputs are L2-normalized by callers or implementations.
 pub trait Embedder {
+    fn id(&self) -> &str {
+        "custom"
+    }
+
     fn dim(&self) -> usize;
 
     fn default_edge_threshold(&self) -> f32 {
@@ -178,6 +184,10 @@ impl Embedder for FeatureHashEmbedder {
         64
     }
 
+    fn id(&self) -> &str {
+        "feature_hash:64"
+    }
+
     fn default_edge_threshold(&self) -> f32 {
         0.75
     }
@@ -199,6 +209,55 @@ impl Embedder for FeatureHashEmbedder {
             vec[bucket] += sign;
         }
         l2_normalize(&vec)
+    }
+}
+
+/// Offline `model2vec-rs` `StaticModel` embedder gated behind `feature = "model2vec"`.
+#[cfg(feature = "model2vec")]
+pub struct Model2VecEmbedder {
+    model: model2vec_rs::model::StaticModel,
+    embedder_id: String,
+    dim_val: usize,
+}
+
+#[cfg(feature = "model2vec")]
+impl Model2VecEmbedder {
+    /// Loads a `StaticModel` strictly from a local directory with optional in-memory int8 quantization.
+    pub fn load_local(
+        dir: impl AsRef<Path>,
+        embedder_id: impl Into<String>,
+        quantize_int8: bool,
+    ) -> Result<Self, SemanticError> {
+        let model =
+            model2vec_rs::model::StaticModel::from_pretrained(dir.as_ref(), None, None, None)
+                .map_err(|e| SemanticError::ModelLoad(e.to_string()))?;
+        let model = if quantize_int8 {
+            model.quantize_int8()
+        } else {
+            model
+        };
+        let dim_val = model.dim();
+        Ok(Self {
+            model,
+            embedder_id: embedder_id.into(),
+            dim_val,
+        })
+    }
+}
+
+#[cfg(feature = "model2vec")]
+impl Embedder for Model2VecEmbedder {
+    fn id(&self) -> &str {
+        &self.embedder_id
+    }
+
+    fn dim(&self) -> usize {
+        self.dim_val
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, SemanticError> {
+        let raw = self.model.encode_single(text);
+        l2_normalize(&raw)
     }
 }
 
@@ -265,5 +324,63 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "model2vec")]
+    #[test]
+    fn model2vec_embedder_reports_id_and_dim_without_network() {
+        let base = std::env::temp_dir().join("holix_tdd_m13_001_local_model");
+        let _ = std::fs::remove_dir_all(&base);
+        let model_dir = base.join("potion-local");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("config.json"),
+            r#"{"model_type":"model2vec","hidden_size":256,"normalize":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            model_dir.join("tokenizer.json"),
+            r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"spin_lock":1,"queue":2,"acquire":3,"guard":4},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+        )
+        .unwrap();
+
+        // Build minimal 5x256 F32 model.safetensors fixture in pure std.
+        let rows = 5usize;
+        let dim = 256usize;
+        let data_bytes = rows * dim * 4;
+        let header_json = format!(
+            r#"{{"embeddings":{{"dtype":"F32","shape":[{rows},{dim}],"data_offsets":[0,{data_bytes}]}}}}"#
+        );
+        let mut st = Vec::with_capacity(8 + header_json.len() + data_bytes);
+        st.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+        st.extend_from_slice(header_json.as_bytes());
+        for r in 0..rows {
+            for c in 0..dim {
+                let val = if c == (r * 37) % dim { 1.0f32 } else { 0.05f32 };
+                st.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        std::fs::write(model_dir.join("model.safetensors"), st).unwrap();
+
+        // Enforce strict zero-network environment during local static model load + embed.
+        std::env::set_var("HF_HUB_OFFLINE", "1");
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+
+        let expected_id = format!("model2vec:{}", model_dir.display());
+        let embedder = Model2VecEmbedder::load_local(&model_dir, &expected_id, true).unwrap();
+        assert_eq!(embedder.id(), expected_id);
+        assert_eq!(embedder.dim(), 256);
+
+        let v_a1 = embedder.embed("spin_lock queue").unwrap();
+        let v_a2 = embedder.embed("spin_lock queue").unwrap();
+        let v_b = embedder.embed("acquire guard").unwrap();
+        assert_eq!(v_a1.len(), 256);
+        assert_eq!(v_a1, v_a2, "embedding must be deterministic");
+        let norm: f32 = v_a1.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-3, "expected unit norm, got {norm}");
+        assert_ne!(v_a1, v_b);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
