@@ -9,7 +9,40 @@ use crate::blackboard::{Blackboard, BlackboardEntry};
 use crate::lattice_index::{ConceptLatticeIndex, ConceptNode};
 use crate::store::{AssetRecord, FoldedProjection, IndexStore, StoreError};
 
-/// Deterministic 64-bit FNV-1a content hash for index-only change detection.
+/// Splits snake_case and camelCase identifiers into extra lexical tokens appended for FTS5 indexing.
+pub fn split_identifier_fts_text(label: &str) -> String {
+    let mut extras = Vec::new();
+    for word in label.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if word.contains('_') {
+            for part in word.split('_').filter(|p| !p.is_empty()) {
+                extras.push(part.to_string());
+            }
+        }
+        let mut cur = String::new();
+        for ch in word.chars() {
+            if ch == '_' {
+                if !cur.is_empty() {
+                    extras.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            if ch.is_uppercase() && !cur.is_empty() && cur.chars().last().is_some_and(char::is_lowercase) {
+                extras.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch);
+        }
+        if !cur.is_empty() && cur != word {
+            extras.push(cur);
+        }
+    }
+    if extras.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} {}", extras.join(" "))
+    }
+}
+
+/// Deterministic FNV-1a 64-bit content hash for index-only change detection.
 pub fn content_hash_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -393,6 +426,7 @@ pub mod sqlite_db {
         let conn = Connection::open(path).map_err(map_sql)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS assets (
@@ -555,6 +589,138 @@ pub mod sqlite_db {
     }
 
     /// Persists an `IndexSnapshot` atomically into `.holix/index.db` without storing raw file bytes.
+    pub fn save_sqlite_delta(
+        path: &Path,
+        snap: &IndexSnapshot,
+        removed_asset_ids: &[u64],
+        dirty_asset_ids: &[u64],
+        removed_proj_ids: &[u32],
+    ) -> Result<(), PersistError> {
+        let mut conn = open_configured(path)?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        {
+            let mut stmt_root = tx
+                .prepare("INSERT OR IGNORE INTO roots (path) VALUES (?1)")
+                .map_err(map_sql)?;
+            for root in &snap.roots {
+                stmt_root.execute(params![root]).map_err(map_sql)?;
+            }
+        }
+        {
+            let mut stmt_del_fts = tx
+                .prepare("DELETE FROM projections_fts WHERE asset_id = ?1")
+                .map_err(map_sql)?;
+            let mut stmt_del_asset = tx
+                .prepare("DELETE FROM assets WHERE asset_id = ?1")
+                .map_err(map_sql)?;
+            for &aid in removed_asset_ids.iter().chain(dirty_asset_ids.iter()) {
+                let aid_i64 = i64::try_from(aid)
+                    .map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?;
+                stmt_del_fts.execute(params![aid_i64]).map_err(map_sql)?;
+                stmt_del_asset.execute(params![aid_i64]).map_err(map_sql)?;
+            }
+        }
+        {
+            let mut stmt_del_upward = tx
+                .prepare("DELETE FROM upward_edges WHERE src_kind = 'proj' AND src_id = ?1")
+                .map_err(map_sql)?;
+            let mut stmt_del_sem = tx
+                .prepare(
+                    "DELETE FROM semantic_edges WHERE (src_kind = 1 AND src_id = ?1) OR (dst_kind = 1 AND dst_id = ?1)",
+                )
+                .map_err(map_sql)?;
+            for &pid in removed_proj_ids {
+                let pid_i64 = i64::from(pid);
+                stmt_del_upward.execute(params![pid_i64]).map_err(map_sql)?;
+                stmt_del_sem.execute(params![pid_i64]).map_err(map_sql)?;
+            }
+        }
+        {
+            let dirty_set: std::collections::HashSet<u64> =
+                dirty_asset_ids.iter().copied().collect();
+            let mut stmt_ins_asset = tx
+                .prepare(
+                    "INSERT INTO assets (asset_id, uri, content_hash, payload_len, modality, mtime_ms, locator, immutable, tags_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(map_sql)?;
+            for &aid in dirty_asset_ids {
+                if let Some((asset, hash)) = snap.assets.get(&aid) {
+                    let tags_json = encode_tags_json(&asset.tags);
+                    stmt_ins_asset
+                        .execute(params![
+                            i64::try_from(asset.asset_id)
+                                .map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
+                            asset.uri,
+                            format!("{hash:016x}"),
+                            i64::try_from(asset.payload_len)
+                                .map_err(|_| PersistError::CorruptSchema("payload_len overflow".into()))?,
+                            modality_to_str(asset.modality),
+                            i64::try_from(asset.mtime_ms)
+                                .map_err(|_| PersistError::CorruptSchema("mtime_ms overflow".into()))?,
+                            asset.locator,
+                            i64::from(asset.immutable),
+                            tags_json,
+                        ])
+                        .map_err(map_sql)?;
+                }
+            }
+            let mut stmt_ins_proj = tx
+                .prepare(
+                    "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds, label) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(map_sql)?;
+            let mut stmt_ins_fts = tx
+                .prepare(
+                    "INSERT INTO projections_fts (proj_id, asset_id, label, uri) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(map_sql)?;
+            let mut stmt_ins_layer = tx
+                .prepare(
+                    "INSERT INTO folded_layers (proj_id, layer_idx, token_count) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(map_sql)?;
+            for proj in snap.projections.values() {
+                if !dirty_set.contains(&proj.asset_id) {
+                    continue;
+                }
+                let asset_uri = snap
+                    .assets
+                    .get(&proj.asset_id)
+                    .map(|(a, _)| a.uri.as_str())
+                    .unwrap_or("");
+                let pid_i64 = i64::from(proj.id);
+                let aid_i64 = i64::try_from(proj.asset_id)
+                    .map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?;
+                stmt_ins_proj
+                    .execute(params![
+                        pid_i64,
+                        aid_i64,
+                        modality_to_str(proj.modality),
+                        i64::from(proj.extractor_id),
+                        encode_coord(proj.coord),
+                        encode_kinds(&proj.kinds),
+                        proj.label,
+                    ])
+                    .map_err(map_sql)?;
+                let fts_label = super::split_identifier_fts_text(&proj.label);
+                stmt_ins_fts
+                    .execute(params![pid_i64, aid_i64, fts_label, asset_uri])
+                    .map_err(map_sql)?;
+                for (idx, &tok) in proj.layer_tokens.iter().enumerate() {
+                    stmt_ins_layer
+                        .execute(params![
+                            pid_i64,
+                            i64::try_from(idx)
+                                .map_err(|_| PersistError::CorruptSchema("layer_idx overflow".into()))?,
+                            i64::from(tok),
+                        ])
+                        .map_err(map_sql)?;
+                }
+            }
+        }
+        tx.commit().map_err(map_sql)
+    }
+
     pub fn save_sqlite(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistError> {
         let mut conn = open_configured(path)?;
         let tx = conn.transaction().map_err(map_sql)?;
@@ -613,12 +779,13 @@ pub mod sqlite_db {
                 ],
             )
             .map_err(map_sql)?;
+            let fts_label = super::split_identifier_fts_text(&proj.label);
             tx.execute(
                 "INSERT INTO projections_fts (proj_id, asset_id, label, uri) VALUES (?1, ?2, ?3, ?4)",
                 params![
                     i64::from(proj.id),
                     i64::try_from(proj.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
-                    proj.label,
+                    fts_label,
                     asset_uri,
                 ],
             )
@@ -1476,6 +1643,32 @@ pub use sqlite_db::{
 };
 
 /// Saves `IndexSnapshot` to `path` (using SQLite when `sqlite` feature is active).
+/// Incrementally persists only `removed_asset_ids`, `dirty_asset_ids`, and `removed_proj_ids`
+/// when SQLite is enabled, falling back to full snapshot write otherwise.
+pub fn save_snapshot_delta(
+    path: &Path,
+    snap: &IndexSnapshot,
+    removed_asset_ids: &[u64],
+    dirty_asset_ids: &[u64],
+    removed_proj_ids: &[u32],
+) -> Result<(), PersistError> {
+    #[cfg(feature = "sqlite")]
+    {
+        sqlite_db::save_sqlite_delta(
+            path,
+            snap,
+            removed_asset_ids,
+            dirty_asset_ids,
+            removed_proj_ids,
+        )
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let _ = (removed_asset_ids, dirty_asset_ids, removed_proj_ids);
+        save_snapshot(path, snap)
+    }
+}
+
 pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistError> {
     #[cfg(feature = "sqlite")]
     {
@@ -1834,5 +2027,199 @@ mod tests {
         assert_eq!(empty_q[0].proj_id, 11);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn save_sqlite_delta_updates_dirty_assets_and_cleans_orphaned_edges() {
+        use std::collections::BTreeMap;
+        use crate::ingest::ingest_bytes;
+
+        let base = std::env::temp_dir().join("holix_m16_sqlite_delta_ghost_edge_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("index.db");
+
+        let mut snap = IndexSnapshot::default();
+        let a_id = ingest_bytes(
+            &mut snap,
+            "a.rs".to_string(),
+            None,
+            "rs",
+            b"pub fn ghost_token_old() {}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let b_id = ingest_bytes(
+            &mut snap,
+            "b.rs".to_string(),
+            None,
+            "rs",
+            b"pub fn stay_token() {}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let old_a_pids: Vec<u32> = snap
+            .projections
+            .values()
+            .filter(|p| p.asset_id == a_id)
+            .map(|p| p.id)
+            .collect();
+        let b_pid = snap
+            .projections
+            .values()
+            .find(|p| p.asset_id == b_id)
+            .map(|p| p.id)
+            .unwrap();
+        save_snapshot(&db_path, &snap).unwrap();
+
+        // Seed concept_node + upward_edges + semantic_edges referencing old_a_pids[0].
+        let old_pid = old_a_pids[0];
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO concept_nodes (node_id, rank, label, gist) VALUES (1, 1, 'C', 'g')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO upward_edges (src_kind, src_id, src_rank, src_opaque, target_node_id, role) VALUES ('proj', ?1, 0, 0, 1, 'Evidences')",
+            rusqlite::params![i64::from(old_pid)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO semantic_edges (src_kind, src_id, dst_kind, dst_id, relation, weight, evidence) VALUES (1, ?1, 1, ?2, 'calls', 0.9, '')",
+            rusqlite::params![i64::from(old_pid), i64::from(b_pid)],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Replace a.rs via ingest_bytes and run save_snapshot_delta.
+        let a_id_new = ingest_bytes(
+            &mut snap,
+            "a.rs".to_string(),
+            None,
+            "rs",
+            b"pub fn fresh_token_new() {}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(a_id_new, a_id);
+        super::save_snapshot_delta(&db_path, &snap, &[], &[a_id], &old_a_pids).unwrap();
+
+        let ghost_hits =
+            super::search_fts(&db_path, "ghost_token_old", None, &BTreeMap::new(), 10).unwrap();
+        assert!(ghost_hits.is_empty(), "old FTS5 rows left ghost hits");
+        let fresh_hits =
+            super::search_fts(&db_path, "fresh_token_new", None, &BTreeMap::new(), 10).unwrap();
+        assert_eq!(fresh_hits.len(), 1);
+        let stay_hits =
+            super::search_fts(&db_path, "stay_token", None, &BTreeMap::new(), 10).unwrap();
+        assert_eq!(stay_hits.len(), 1);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let upward_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM upward_edges WHERE src_id = ?1",
+                rusqlite::params![i64::from(old_pid)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sem_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM semantic_edges WHERE src_id = ?1 OR dst_id = ?1",
+                rusqlite::params![i64::from(old_pid)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(upward_left, 0, "orphaned upward_edges not pruned");
+        assert_eq!(sem_left, 0, "orphaned semantic_edges not pruned");
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn identifier_split_hits_fts5_while_doc_comments_route_semantically() {
+        let base = std::env::temp_dir().join("holix_tdd_m15_001_split_index");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("index.db");
+
+        let c_src = "/**\n * Throttle dirty page writeback across backing devices when memory pressure rises.\n */\nvoid balance_dirty_pages_ratelimited(struct address_space *mapping)\n{\n    unsigned long pages = 0;\n}\n";
+        let mut store = crate::store::IndexStore::new();
+        let mut next_pid = 1u32;
+        let pids = crate::ingest::ingest_markdown_or_code(
+            &mut store,
+            1,
+            "mm/page-writeback.c".to_string(),
+            Modality::Text,
+            1,
+            c_src,
+            &mut next_pid,
+        )
+        .unwrap();
+        assert!(!pids.is_empty());
+
+        let mut snap = IndexSnapshot::default();
+        if let Some(a) = store.asset(1) {
+            snap.assets.insert(a.asset_id, (a.clone(), content_hash_64(c_src.as_bytes())));
+        }
+        for p in store.projections() {
+            snap.projections.insert(p.id, p.clone());
+        }
+        save_snapshot(&db_path, &snap).unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT COUNT(*) FROM projections_fts WHERE projections_fts MATCH 'balance AND ratelimited'")
+            .unwrap();
+        // Warm SQLite page cache once, then measure FTS5 split-identifier query latency.
+        let _: i64 = stmt.query_row([], |row| row.get(0)).unwrap();
+        let t0 = std::time::Instant::now();
+        let fts_hits: i64 = stmt.query_row([], |row| row.get(0)).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        drop(stmt);
+        assert!(
+            fts_hits >= 1,
+            "snake_case split tokens must hit projections_fts (got {fts_hits})"
+        );
+        let limit_ms = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
+        assert!(
+            elapsed_ms < limit_ms,
+            "FTS5 split-identifier query must complete in < {limit_ms} ms, took {elapsed_ms:.3} ms"
+        );
+
+        #[cfg(feature = "semantic")]
+        {
+            use crate::semantic::{
+                Embedder, FeatureHashEmbedder, OrionRouter, SemanticId, SemanticKind, VectorRouter,
+            };
+            let vdb_path = base.join("router.vdb");
+            let embedder = FeatureHashEmbedder;
+            let mut router = OrionRouter::open(&vdb_path).unwrap();
+            let mut target_sid = None;
+            for p in store.projections() {
+                let text = format!("{} mm/page-writeback.c", p.label);
+                let sid = SemanticId::new(SemanticKind::Fold, u64::from(p.id));
+                router.upsert(sid, &embedder.embed(&text).unwrap()).unwrap();
+                target_sid = Some(sid);
+            }
+            let hits = router
+                .search_kinds(
+                    &embedder.embed("dirty page writeback throttling").unwrap(),
+                    5,
+                    &[SemanticKind::Fold],
+                )
+                .unwrap();
+            assert!(!hits.is_empty());
+            assert_eq!(Some(hits[0].0), target_sid);
+        }
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
