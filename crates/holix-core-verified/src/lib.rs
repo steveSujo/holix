@@ -32,6 +32,7 @@ pub mod coords;
 pub mod lattice;
 pub mod pdf;
 pub mod retrieval;
+pub mod store_compat;
 pub mod tokens;
 
 /// Checked `u32` span end helper for Layer 2 boundary smoke checks.
