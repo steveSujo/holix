@@ -199,20 +199,22 @@ cargo test --release -p holix-cli --test mcp_e2e niah_benchmark_measures_recall_
 
 ## External Benchmarks ([`holix-bench`](https://github.com/steveSujo/holix-bench))
 
-External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix` (`--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, `AmazonScience/document-haystack` PDFs, and the sparse Linux kernel tree ([`results/v1.3.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md), [`results/v1.4.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.4.0.md), [`results/v1.5.0.md`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.5.0.md)):
+External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix` (`v1.5.0`, `--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, `AmazonScience/document-haystack` PDFs, and a sparse Linux kernel tree ([`v1.5.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.5.0.md) · [`v1.4.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.4.0.md) · [`v1.3.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md)):
 
-| Suite | Raw Input | Holix Tokens | Reduction | Recall | MCP Latency |
-| :--- | :--- | ---: | ---: | :---: | ---: |
-| [`linux_kernel` (`v1.5.0`)](https://github.com/steveSujo/holix-bench/blob/main/suites/linux_kernel/run.py) | `7,921,288` tokens (`3,119` files, `30.22 MB`, `161,835` projections) | `709` (`103` discover + `606` hydrate) | `99.991%` | `4/4` | `66,323.0 ms` |
-| [`mixed_workspace`](https://github.com/steveSujo/holix-bench/blob/main/suites/mixed_workspace/run.py) | `161,574` tokens (`.md`/`.csv`/`.eml` + mount) | `101` | `99.94%` | `3/3` | `534.2 ms` |
-| [`text_niah` (`32k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `32,902` tokens | `23` | `99.93%` | `1/1` | `89.7 ms` |
-| [`text_niah` (`65k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `65,674` tokens | `26` | `99.96%` | `1/1` | `88.9 ms` |
-| [`text_niah` (`131k`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `131,212` tokens | `23` | `99.98%` | `1/1` | `110.1 ms` |
-| [`text_niah` (`prose_paraphrase`)](https://github.com/steveSujo/holix-bench/blob/main/suites/text_niah/run.py) | `32,821` tokens (paraphrase in haystack) | `86` | `99.74%` | `1/1` | `124.4 ms` |
-| [`pdf_haystack` (`synthetic`)](https://github.com/steveSujo/holix-bench/blob/main/suites/pdf_haystack/run.py) | `0.47 MB` (`23` PDFs, `690` pages) | `816` | — | `3/3` | `152.7 ms` |
-| [`pdf_haystack` (`document-haystack`, `v1.4.0`)](https://github.com/steveSujo/holix-bench/blob/main/suites/pdf_haystack/run.py) | `54.14 MB` (`6` PDFs, `> 4 MiB` each) | `2,121` (`1,509` discover + `6/6` `#p:N` hydrate) | — | `6/6` | `3,673.2 ms` (total 6 queries + 6 hydrations) |
+| Suite | Raw Input | Holix Tokens | Reduction | Recall | Ingest | MCP Latency |
+| :--- | :--- | ---: | ---: | :---: | ---: | ---: |
+| [`linux_kernel`](https://github.com/steveSujo/holix-bench/tree/main/suites/linux_kernel)¹ | `7.92M` tokens (`3,119` files, `30.2 MB`) | `709` | `99.99%` | `4/4` | `~29.9 min` | `66.3 s` |
+| [`mixed_workspace`](https://github.com/steveSujo/holix-bench/tree/main/suites/mixed_workspace) | `161.6k` tokens (`.md`/`.csv`/`.eml` + mount) | `101` | `99.94%` | `3/3` | `3.5 s` | `524 ms` |
+| [`text_niah` (`32k`)](https://github.com/steveSujo/holix-bench/tree/main/suites/text_niah) | `32.9k` tokens | `23` | `99.93%` | `1/1` | `2.0 s` | `88 ms` |
+| [`text_niah` (`65k`)](https://github.com/steveSujo/holix-bench/tree/main/suites/text_niah) | `65.7k` tokens | `23` | `99.96%` | `1/1` | `2.0 s` | `104 ms` |
+| [`text_niah` (`131k`)](https://github.com/steveSujo/holix-bench/tree/main/suites/text_niah) | `131.2k` tokens | `23` | `99.98%` | `1/1` | `2.0 s` | `93 ms` |
+| [`text_niah` (`prose_paraphrase`)](https://github.com/steveSujo/holix-bench/tree/main/suites/text_niah)² | `32.8k` tokens (paraphrased needle) | `86` | `99.74%` | `1/1` | — | `124 ms` |
+| [`pdf_haystack` (`synthetic`)](https://github.com/steveSujo/holix-bench/tree/main/suites/pdf_haystack) | `0.47 MB` (`23` PDFs, `690` pages) | `1,013` | — | `3/3` | `4.2 s` | `1.5 s` |
+| [`pdf_haystack` (`document-haystack`)](https://github.com/steveSujo/holix-bench/tree/main/suites/pdf_haystack)³ | `54.14 MB` (`6` PDFs, `> 4 MiB` each) | `1,799` | — | `6/6` | `8.2 s` | `4.7 s` |
 
-In `v1.4.0`, `holix` decodes PDFs page-by-page via `lopdf` (`feature = "pdf"`), folds extracted text through `prose.rs`, and hydrates `#p:N` pages through Layer 1's `allow_raw_hydration` gate (`6/6` hydrated, `0` `SpanExceedsMaxBytes` errors).
+1. **`linux_kernel`:** `161,835` projections; `103` discover + `606` hydrate tokens. Ingest split: `6.7 min` `index.db` + `23.2 min` `router.vdb` (hit `30 min` timeout).
+2. **`prose_paraphrase`:** Measured on `v1.3.0`.
+3. **`document-haystack`:** `1,521` discover + `6/6` `#p:N` page hydrations (`0` `SpanExceedsMaxBytes` errors via `lopdf` page-by-page decoding and Layer 1's `allow_raw_hydration` gate).
 
 ## Verification
 
