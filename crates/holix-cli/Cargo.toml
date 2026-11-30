@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -15,13 +14,18 @@ categories.workspace = true
 name = "holix"
 path = "src/main.rs"
 
+[features]
+default = ["model2vec"]
+model2vec = ["holix-rs/model2vec", "dep:ureq"]
+
 [dependencies]
 holix-core-verified = { version = "1.5.0", path = "../holix-core-verified" }
-holix-rs = { version = "1.5.0", path = "../holix-rs", features = ["sqlite", "csv-xlsx", "email", "semantic", "model2vec", "ast-bundle", "pdf", "lean"] }
+holix-rs = { version = "1.5.0", path = "../holix-rs", features = ["sqlite", "csv-xlsx", "email", "semantic", "ast-bundle", "pdf", "lean"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 
 [lints]
 workspace = true
