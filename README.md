@@ -1,7 +1,7 @@
 # holix
 
 [![Crates.io](https://img.shields.io/crates/v/holix-cli.svg)](https://crates.io/crates/holix-cli)
-[![Docs.rs](https://docs.rs/holix-rs/badge.svg)](https://docs.rs/holix-rs)
+[![Docs.rs](https://img.shields.io/docsrs/holix-rs)](https://docs.rs/holix-rs)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Verified: Lean 4 + Kani](https://img.shields.io/badge/verified-Lean%204%20%2B%20Kani-success.svg)](formal/)
 
