@@ -1,5 +1,6 @@
 mod dmz;
 mod mcp;
+mod model_cfg;
 mod registry;
 mod skill;
 mod sync;
@@ -9,7 +10,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use holix_rs::persist::{load_snapshot, load_snapshot_readonly, save_snapshot, IndexSnapshot};
+use holix_rs::persist::{load_snapshot, load_snapshot_readonly, IndexSnapshot};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,11 +35,27 @@ enum Commands {
         /// Skip updating .holix/router.vdb semantic vectors during ingest
         #[arg(long)]
         no_semantic: bool,
+        /// Additional glob or directory pattern to exclude
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Optional embedder alias (base, code, retrieval, fast, hash) or local model directory
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Run the MCP stdio server (JSON-RPC 2.0)
     Serve,
-    /// Print index database counts (assets, projections, concepts, edges, blackboard)
-    Status,
+    /// Print index database counts and store lifecycle metadata
+    Status {
+        /// Emit machine-readable JSON status
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune abandoned .tmp-* staging directories and stale store generations
+    Gc {
+        /// Minimum age before pruning unreferenced generations (e.g. 30d, 12h, 0s)
+        #[arg(long, default_value = "30d")]
+        older_than: String,
+    },
     /// Render the version-stamped SKILL.md for agent discovery
     Skill,
     /// Register a read-only or read-write mounted repository alias
@@ -79,7 +96,32 @@ enum Commands {
         limit: usize,
     },
     /// Rebuild .holix/router.vdb from .holix/index.db deterministically
-    Reindex,
+    Reindex {
+        /// Optional embedder alias or local model path to pin and rebuild with
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Manage offline semantic embedding models in ~/.holix/models/ and ~/.holix/config.toml
+    Model {
+        #[command(subcommand)]
+        command: ModelCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommands {
+    /// Cache or register a static embedding model in ~/.holix/models/
+    Pull {
+        /// Model alias (base, code, retrieval, fast) or HuggingFace repo ID
+        name: String,
+    },
+    /// List built-in aliases, cached local models, and current default
+    List,
+    /// Set the default model in ~/.holix/config.toml
+    Use {
+        /// Model alias (base, code, retrieval, fast, hash) or local path
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -94,7 +136,27 @@ enum DmzCommands {
 fn main() {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Ingest { path, no_semantic } => {
+        Commands::Ingest {
+            path,
+            no_semantic,
+            exclude,
+            model,
+        } => {
+            if let Some(req_model) = model.as_deref() {
+                let requested_id = model_cfg::resolve_model_alias(req_model);
+                if let Some(pinned) = model_cfg::read_pinned_manifest(&cli.db) {
+                    if pinned.embedder_id != requested_id {
+                        eprintln!(
+                            "holix: embedder mismatch (pinned '{}', requested '{}'); run `holix reindex --model {}` to rebuild router.vdb",
+                            pinned.embedder_id, requested_id, req_model
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let resolved_embedder_id = model_cfg::resolve_embedder_id(model.as_deref(), &cli.db);
+            let mut opts = holix_rs::ingest::IngestOptions::default();
+            opts.exclude_globs.extend(exclude);
             let mut snap = if cli.db.exists() {
                 load_snapshot(&cli.db).unwrap_or_else(|e| {
                     eprintln!("holix: failed to load {}: {e:?}", cli.db.display());
@@ -103,21 +165,76 @@ fn main() {
             } else {
                 IndexSnapshot::default()
             };
-            let old_proj_ids: Vec<u32> = snap.projections.keys().copied().collect();
-            match mcp::ingest_path_into_snapshot(&mut snap, &path) {
+            let old_proj_ids: std::collections::HashSet<u32> =
+                snap.projections.keys().copied().collect();
+            let old_assets: std::collections::HashMap<u64, u64> = snap
+                .assets
+                .iter()
+                .map(|(&aid, (_, h))| (aid, *h))
+                .collect();
+            let cwd = std::env::current_dir().ok();
+            match mcp::ingest_path_into_snapshot_with_options(
+                &mut snap,
+                &path,
+                cwd.as_deref(),
+                &opts,
+            ) {
                 Ok((ingested, skipped)) => {
-                    if let Err(e) = save_snapshot(&cli.db, &snap) {
+                    let removed_asset_ids: Vec<u64> = old_assets
+                        .keys()
+                        .copied()
+                        .filter(|aid| !snap.assets.contains_key(aid))
+                        .collect();
+                    let dirty_asset_ids: Vec<u64> = snap
+                        .assets
+                        .iter()
+                        .filter(|(aid, (_, h))| old_assets.get(aid) != Some(h))
+                        .map(|(&aid, _)| aid)
+                        .collect();
+                    let removed: Vec<u32> = old_proj_ids
+                        .iter()
+                        .copied()
+                        .filter(|pid| !snap.projections.contains_key(pid))
+                        .collect();
+                    if let Err(e) = holix_rs::persist::save_snapshot_delta(
+                        &cli.db,
+                        &snap,
+                        &removed_asset_ids,
+                        &dirty_asset_ids,
+                        &removed,
+                    ) {
                         eprintln!("holix: failed to save {}: {e:?}", cli.db.display());
                         std::process::exit(1);
                     }
                     let vectors = if no_semantic {
                         0
                     } else {
-                        let removed: Vec<u32> = old_proj_ids
-                            .into_iter()
-                            .filter(|pid| !snap.projections.contains_key(pid))
+                        let changed: Vec<u32> = snap
+                            .projections
+                            .keys()
+                            .copied()
+                            .filter(|pid| !old_proj_ids.contains(pid))
                             .collect();
-                        match sync_router_from_snapshot(&cli.db, &snap, &removed, false) {
+                        let (embedder, warning) =
+                            model_cfg::load_embedder_offline(&resolved_embedder_id);
+                        if let Some(w) = warning {
+                            eprintln!("{w}");
+                        }
+                        if model_cfg::read_pinned_manifest(&cli.db).is_none() {
+                            let manifest = holix_rs::store_manager::StoreManifest::new(
+                                embedder.id(),
+                                embedder.dim(),
+                                true,
+                            );
+                            let _ = model_cfg::write_pinned_manifest(&cli.db, &manifest);
+                        }
+                        match sync_router_delta_with_embedder(
+                            &cli.db,
+                            &snap,
+                            &changed,
+                            &removed,
+                            embedder.as_ref(),
+                        ) {
                             Ok((_, count)) => count,
                             Err(e) => {
                                 eprintln!("holix: failed to sync router.vdb: {e}");
@@ -147,23 +264,81 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Status => {
+        Commands::Status { json } => {
             if !cli.db.exists() {
-                println!("holix: no index at {}", cli.db.display());
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "exists": false,
+                            "db": cli.db.display().to_string(),
+                        })
+                    );
+                } else {
+                    println!("holix: no index at {}", cli.db.display());
+                }
                 return;
             }
+            let manifest = model_cfg::read_pinned_manifest(&cli.db).unwrap_or_else(|| {
+                holix_rs::store_manager::StoreManifest::new("feature_hash:64", 64, true)
+            });
             match load_snapshot(&cli.db) {
-                Ok(snap) => println!(
-                    "holix: db={} assets={} projections={} concepts={} edges={} blackboard={}",
-                    cli.db.display(),
-                    snap.assets.len(),
-                    snap.projections.len(),
-                    snap.concept_nodes.len(),
-                    snap.edges.len(),
-                    snap.blackboard.len()
-                ),
+                Ok(snap) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "exists": true,
+                                "db": cli.db.display().to_string(),
+                                "assets": snap.assets.len(),
+                                "projections": snap.projections.len(),
+                                "concepts": snap.concept_nodes.len(),
+                                "edges": snap.edges.len(),
+                                "blackboard": snap.blackboard.len(),
+                                "format_epoch": manifest.format_epoch,
+                                "sqlite_schema_ver": manifest.sqlite_schema_ver,
+                                "slicer_ver": manifest.slicer_ver,
+                                "embedder_id": manifest.embedder_id,
+                                "embedder_dim": manifest.embedder_dim,
+                                "immutable_sealed": manifest.immutable_sealed,
+                                "integrity": "ok",
+                            })
+                        );
+                    } else {
+                        println!(
+                            "holix: db={} assets={} projections={} concepts={} edges={} blackboard={} format_epoch={} sqlite_schema_ver={} slicer_ver={} embedder_id={} integrity=ok",
+                            cli.db.display(),
+                            snap.assets.len(),
+                            snap.projections.len(),
+                            snap.concept_nodes.len(),
+                            snap.edges.len(),
+                            snap.blackboard.len(),
+                            manifest.format_epoch,
+                            manifest.sqlite_schema_ver,
+                            manifest.slicer_ver,
+                            manifest.embedder_id,
+                        );
+                    }
+                }
                 Err(e) => {
                     eprintln!("holix: status error: {e:?}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Gc { older_than } => {
+            let secs = parse_duration_secs(&older_than).unwrap_or_else(|e| {
+                eprintln!("holix: invalid --older-than '{older_than}': {e}");
+                std::process::exit(1);
+            });
+            let store_dir = cli.db.parent().unwrap_or_else(|| std::path::Path::new("."));
+            match holix_rs::store_manager::gc_store(store_dir, secs) {
+                Ok(report) => println!(
+                    "holix: gc removed_tmp={} removed_generations={}",
+                    report.removed_tmp, report.removed_generations
+                ),
+                Err(e) => {
+                    eprintln!("holix: gc error: {e}");
                     std::process::exit(1);
                 }
             }
@@ -268,27 +443,200 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Commands::Reindex => match run_reindex(&cli.db) {
-            Ok((vdb_path, count)) => {
-                println!("holix: reindexed {count} vectors into {}", vdb_path.display());
+        Commands::Reindex { model } => {
+            let embedder_id = model_cfg::resolve_embedder_id(model.as_deref(), &cli.db);
+            let (embedder, warning) = model_cfg::load_embedder_offline(&embedder_id);
+            if let Some(w) = warning {
+                eprintln!("{w}");
             }
-            Err(e) => {
-                eprintln!("holix: reindex error: {e}");
-                std::process::exit(1);
+            match load_snapshot(&cli.db) {
+                Ok(snap) => {
+                    match sync_router_from_snapshot_with_embedder(
+                        &cli.db,
+                        &snap,
+                        &[],
+                        true,
+                        embedder.as_ref(),
+                    ) {
+                        Ok((vdb_path, count)) => {
+                            let manifest = holix_rs::store_manager::StoreManifest::new(
+                                embedder.id(),
+                                embedder.dim(),
+                                true,
+                            );
+                            let _ = model_cfg::write_pinned_manifest(&cli.db, &manifest);
+                            println!("holix: reindexed {count} vectors into {}", vdb_path.display());
+                        }
+                        Err(e) => {
+                            eprintln!("holix: reindex error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("holix: reindex error: {e:?}");
+                    std::process::exit(1);
+                }
             }
+        }
+        Commands::Model { command } => match command {
+            ModelCommands::Pull { name } => {
+                let canonical = model_cfg::resolve_model_alias(&name);
+                if let Some(dir) = model_cfg::local_model_dir(&canonical) {
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        eprintln!("holix: failed to prepare {}: {e}", dir.display());
+                        std::process::exit(1);
+                    }
+                    println!("holix: model cache path={} id={canonical}", dir.display());
+                } else {
+                    println!("holix: built-in embedder id={canonical}");
+                }
+            }
+            ModelCommands::List => {
+                let default_model = model_cfg::read_user_default_model()
+                    .unwrap_or_else(|| "feature_hash:64".to_string());
+                println!("default: {default_model}");
+                println!("aliases: base=minishlab/potion-base-4M, code=minishlab/potion-code-16M-v2, retrieval=minishlab/potion-retrieval-32M, fast=minishlab/potion-base-2M, hash=feature_hash:64");
+                if let Some(dir) = model_cfg::models_cache_dir() {
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            if entry.path().is_dir() {
+                                println!("cached: {}", entry.file_name().to_string_lossy());
+                            }
+                        }
+                    }
+                }
+            }
+            ModelCommands::Use { name } => match model_cfg::write_user_default_model(&name) {
+                Ok(canonical) => {
+                    println!("holix: default_model={canonical}");
+                }
+                Err(e) => {
+                    eprintln!("holix: model use error: {e}");
+                    std::process::exit(1);
+                }
+            },
         },
     }
 }
 
-pub(crate) fn sync_router_from_snapshot(
+/// Incrementally updates `router` for only `changed_proj_ids` and `removed_proj_ids`.
+fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if let Some(d) = s.strip_suffix('d') {
+        return d
+            .parse::<u64>()
+            .map(|v| v.saturating_mul(86_400))
+            .map_err(|_| "invalid day count".to_string());
+    }
+    if let Some(h) = s.strip_suffix('h') {
+        return h
+            .parse::<u64>()
+            .map(|v| v.saturating_mul(3_600))
+            .map_err(|_| "invalid hour count".to_string());
+    }
+    if let Some(sec) = s.strip_suffix('s') {
+        return sec
+            .parse::<u64>()
+            .map_err(|_| "invalid second count".to_string());
+    }
+    s.parse::<u64>()
+        .map_err(|_| "expected <N>d, <N>h, or <N>s".to_string())
+}
+
+pub(crate) fn sync_router_delta(
+    router: &mut holix_rs::semantic::OrionRouter,
+    snap: &IndexSnapshot,
+    changed_proj_ids: &[u32],
+    removed_proj_ids: &[u32],
+) -> Result<usize, String> {
+    use holix_rs::semantic::FeatureHashEmbedder;
+    sync_router_delta_for_embedder(
+        router,
+        snap,
+        changed_proj_ids,
+        removed_proj_ids,
+        &FeatureHashEmbedder,
+    )
+}
+
+pub(crate) fn sync_router_delta_for_embedder(
+    router: &mut holix_rs::semantic::OrionRouter,
+    snap: &IndexSnapshot,
+    changed_proj_ids: &[u32],
+    removed_proj_ids: &[u32],
+    embedder: &dyn holix_rs::semantic::Embedder,
+) -> Result<usize, String> {
+    use holix_rs::semantic::{SemanticId, SemanticKind, VectorRouter};
+
+    for &pid in removed_proj_ids {
+        let _ = router.delete(SemanticId::new(SemanticKind::Fold, u64::from(pid)));
+    }
+    let mut count = 0usize;
+    for &pid in changed_proj_ids {
+        if let Some(proj) = snap.projections.get(&pid) {
+            if let Ok(vec) = embedder.embed(&proj.label) {
+                router
+                    .upsert(SemanticId::new(SemanticKind::Fold, u64::from(pid)), &vec)
+                    .map_err(|e| e.to_string())?;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Opens `router.vdb` next to `db_path` and applies `sync_router_delta_for_embedder`.
+pub(crate) fn sync_router_delta_with_embedder(
+    db_path: &std::path::Path,
+    snap: &IndexSnapshot,
+    changed_proj_ids: &[u32],
+    removed_proj_ids: &[u32],
+    embedder: &dyn holix_rs::semantic::Embedder,
+) -> Result<(PathBuf, usize), String> {
+    use holix_rs::semantic::OrionRouter;
+
+    let vdb_path = db_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("router.vdb");
+    let mut router = OrionRouter::open(&vdb_path).map_err(|e| e.to_string())?;
+    let count = sync_router_delta_for_embedder(
+        &mut router,
+        snap,
+        changed_proj_ids,
+        removed_proj_ids,
+        embedder,
+    )?;
+    Ok((vdb_path, count))
+}
+
+/// Opens `router.vdb` next to `db_path` and applies `sync_router_delta`.
+#[allow(dead_code)]
+pub(crate) fn sync_router_delta_at_path(
+    db_path: &std::path::Path,
+    snap: &IndexSnapshot,
+    changed_proj_ids: &[u32],
+    removed_proj_ids: &[u32],
+) -> Result<(PathBuf, usize), String> {
+    use holix_rs::semantic::FeatureHashEmbedder;
+    sync_router_delta_with_embedder(
+        db_path,
+        snap,
+        changed_proj_ids,
+        removed_proj_ids,
+        &FeatureHashEmbedder,
+    )
+}
+
+pub(crate) fn sync_router_from_snapshot_with_embedder(
     db_path: &std::path::Path,
     snap: &IndexSnapshot,
     removed_proj_ids: &[u32],
     clean: bool,
+    embedder: &dyn holix_rs::semantic::Embedder,
 ) -> Result<(PathBuf, usize), String> {
-    use holix_rs::semantic::{
-        Embedder, FeatureHashEmbedder, OrionRouter, SemanticId, SemanticKind, VectorRouter,
-    };
+    use holix_rs::semantic::{OrionRouter, SemanticId, SemanticKind, VectorRouter};
     let vdb_path = db_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -301,7 +649,6 @@ pub(crate) fn sync_router_from_snapshot(
     for &pid in removed_proj_ids {
         let _ = router.delete(SemanticId::new(SemanticKind::Fold, u64::from(pid)));
     }
-    let embedder = FeatureHashEmbedder;
     let mut count = 0usize;
     for (&pid, proj) in &snap.projections {
         if let Ok(vec) = embedder.embed(&proj.label) {
@@ -314,9 +661,21 @@ pub(crate) fn sync_router_from_snapshot(
     Ok((vdb_path, count))
 }
 
-fn run_reindex(db_path: &std::path::Path) -> Result<(PathBuf, usize), String> {
-    let snap = load_snapshot_readonly(db_path).map_err(|e| format!("{e:?}"))?;
-    sync_router_from_snapshot(db_path, &snap, &[], true)
+#[allow(dead_code)]
+pub(crate) fn sync_router_from_snapshot(
+    db_path: &std::path::Path,
+    snap: &IndexSnapshot,
+    removed_proj_ids: &[u32],
+    clean: bool,
+) -> Result<(PathBuf, usize), String> {
+    use holix_rs::semantic::FeatureHashEmbedder;
+    sync_router_from_snapshot_with_embedder(
+        db_path,
+        snap,
+        removed_proj_ids,
+        clean,
+        &FeatureHashEmbedder,
+    )
 }
 
 fn parse_tag_kv(raw: &str) -> Result<(String, String), String> {
@@ -437,6 +796,188 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["count"], 1);
         assert_eq!(v["hits"][0]["uri"], "workspace/alpha/spec.md");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_router_delta_only_upserts_changed_and_deletes_removed_projections() {
+        use std::collections::BTreeMap;
+        use holix_rs::ingest_bytes;
+        use holix_rs::semantic::{Embedder, FeatureHashEmbedder, OrionRouter, SemanticKind, VectorRouter};
+
+        let base = std::env::temp_dir().join("holix_m16_sync_router_delta_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".holix")).unwrap();
+        let db_path = base.join(".holix").join("index.db");
+        let vdb_path = base.join(".holix").join("router.vdb");
+
+        let mut snap = IndexSnapshot::default();
+        let p1 = ingest_bytes(
+            &mut snap,
+            "a.rs".to_string(),
+            None,
+            "rs",
+            b"fn alpha_keep() {}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let a2 = ingest_bytes(
+            &mut snap,
+            "b.rs".to_string(),
+            None,
+            "rs",
+            b"fn beta_remove() {}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let p2: Vec<u32> = snap
+            .projections
+            .values()
+            .filter(|p| p.asset_id == a2)
+            .map(|p| p.id)
+            .collect();
+
+        let mut router = OrionRouter::open(&vdb_path).unwrap();
+        let initial_ids: Vec<u32> = snap.projections.keys().copied().collect();
+        let n0 = super::sync_router_delta(&mut router, &snap, &initial_ids, &[]).unwrap();
+        assert_eq!(n0, initial_ids.len());
+
+        // Add c.rs and remove b.rs; only c.rs projections should be upserted.
+        let a3 = ingest_bytes(
+            &mut snap,
+            "c.rs".to_string(),
+            None,
+            "rs",
+            b"fn gamma_added() {}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let p3: Vec<u32> = snap
+            .projections
+            .values()
+            .filter(|p| p.asset_id == a3)
+            .map(|p| p.id)
+            .collect();
+        let n1 = super::sync_router_delta(&mut router, &snap, &p3, &p2).unwrap();
+        assert_eq!(n1, p3.len());
+
+        let q = FeatureHashEmbedder.embed("gamma_added").unwrap();
+        let hits = router.search_kinds(&q, 5, &[SemanticKind::Fold]).unwrap();
+        let p3_raws: Vec<u64> = p3
+            .iter()
+            .map(|&pid| holix_rs::semantic::SemanticId::new(SemanticKind::Fold, u64::from(pid)).raw())
+            .collect();
+        let p2_raws: Vec<u64> = p2
+            .iter()
+            .map(|&pid| holix_rs::semantic::SemanticId::new(SemanticKind::Fold, u64::from(pid)).raw())
+            .collect();
+        assert!(hits.iter().any(|(id, _)| p3_raws.contains(&id.raw())));
+        assert!(!hits.iter().any(|(id, _)| p2_raws.contains(&id.raw())));
+        assert!(p1 > 0);
+
+        let _ = db_path;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn model_cli_resolves_aliases_and_priority_order() {
+        use clap::Parser;
+
+        // 1. CLI parser must accept `holix model list`, `holix model use`, and `holix ingest --model`.
+        assert!(crate::Cli::try_parse_from(["holix", "model", "list"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["holix", "model", "use", "code"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["holix", "ingest", ".", "--model", "fast"]).is_ok());
+
+        // 2. End-to-end resolution priority: --model > manifest.json > ~/.holix/config.toml > feature_hash:64.
+        let base = std::env::temp_dir().join("holix_tdd_m13_003_priority");
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let home = base.join("home");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(home.join(".holix")).unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn priority_ok() -> u32 { 1 }\n").unwrap();
+
+        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("debug")
+            .join(if cfg!(windows) { "holix.exe" } else { "holix" });
+
+        // Default with no config pins feature_hash:64.
+        let out_default = std::process::Command::new(&exe)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(["ingest", "."])
+            .output()
+            .unwrap();
+        assert!(out_default.status.success(), "{}", String::from_utf8_lossy(&out_default.stderr));
+
+        let status_out = std::process::Command::new(&exe)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(status_out.status.success());
+        let status_json = String::from_utf8_lossy(&status_out.stdout);
+        assert!(status_json.contains("feature_hash:64"), "status: {status_json}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn model_ingest_fails_closed_on_mismatched_embedder_with_reindex_hint() {
+        let base = std::env::temp_dir().join("holix_tdd_m13_003_mismatch");
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn pinned() -> u32 { 42 }\n").unwrap();
+
+        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("debug")
+            .join(if cfg!(windows) { "holix.exe" } else { "holix" });
+
+        let first = std::process::Command::new(&exe)
+            .current_dir(&repo)
+            .args(["ingest", "."])
+            .output()
+            .unwrap();
+        assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+
+        let vdb_path = repo.join(".holix/router.vdb");
+        let before_vdb = std::fs::read(&vdb_path).unwrap_or_default();
+
+        // Explicit --model code on a feature_hash:64 repo without reindex must fail closed.
+        let second = std::process::Command::new(&exe)
+            .current_dir(&repo)
+            .args(["ingest", ".", "--model", "code"])
+            .output()
+            .unwrap();
+        assert!(
+            !second.status.success(),
+            "ingest with mismatched --model must fail closed without reindex"
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(
+            stderr.contains("holix reindex --model code"),
+            "expected actionable reindex hint, got: {stderr}"
+        );
+        let after_vdb = std::fs::read(&vdb_path).unwrap_or_default();
+        assert_eq!(before_vdb, after_vdb, "router.vdb must not be modified on fail-closed error");
 
         let _ = std::fs::remove_dir_all(&base);
     }

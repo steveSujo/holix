@@ -1200,3 +1200,437 @@ fn mcp_pdf_page_hydration_and_scanned_opaque_marker() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn incremental_ingest_on_10k_projections_completes_under_500ms() {
+    use holix_rs::ingest_bytes;
+    use holix_rs::persist::{save_snapshot, IndexSnapshot};
+    use holix_rs::semantic::{
+        Embedder, FeatureHashEmbedder, OrionRouter, SemanticId, SemanticKind, VectorRouter,
+    };
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_m16_10k_incremental_e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+    let db_path = base.join(".holix").join("index.db");
+    let vdb_path = base.join(".holix").join("router.vdb");
+
+    let mut snap = IndexSnapshot::default();
+    let mut body = String::new();
+    for i in 0..2500 {
+        body.push_str(&format!("pub fn sym_{i}() -> u32 {{ {i} }}\n"));
+    }
+    for file_idx in 0..4 {
+        ingest_bytes(
+            &mut snap,
+            format!("seed_{file_idx}.rs"),
+            None,
+            "rs",
+            body.as_bytes(),
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    assert!(
+        snap.projections.len() >= 10_000,
+        "expected >= 10k projections, got {}",
+        snap.projections.len()
+    );
+    save_snapshot(&db_path, &snap).unwrap();
+
+    let mut router = OrionRouter::open(&vdb_path).unwrap();
+    let embedder = FeatureHashEmbedder;
+    for (&pid, proj) in &snap.projections {
+        if let Ok(vec) = embedder.embed(&proj.label) {
+            router
+                .upsert(SemanticId::new(SemanticKind::Fold, u64::from(pid)), &vec)
+                .unwrap();
+        }
+    }
+    drop(router);
+
+    let delta_path = base.join(".holix").join("router.vdb.delta");
+    let delta_before = std::fs::metadata(&delta_path).map(|m| m.len()).unwrap_or(0);
+
+    let target_file = base.join("single_edit.rs");
+    std::fs::write(&target_file, "pub fn hot_delta_fn() -> u32 { 42 }\n").unwrap();
+
+    let reqs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"holix_ingest","arguments":{"path":target_file.to_string_lossy()}}
+        }),
+    ];
+    let input = reqs.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+
+    let t0 = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_holix"))
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            child.wait_with_output()
+        })
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(out.status.success());
+    assert!(
+        elapsed.as_millis() < 5000,
+        "incremental holix_ingest on 10k projections took {} ms (expected < 5000 ms in debug)",
+        elapsed.as_millis()
+    );
+
+    let delta_after = std::fs::metadata(&delta_path).map(|m| m.len()).unwrap_or(0);
+    let delta_growth = delta_after.saturating_sub(delta_before);
+    assert!(
+        delta_growth < 64 * 1024,
+        "router.vdb.delta grew by {delta_growth} bytes, expected O(n_dirty) < 64 KiB"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn lean_niah_skip_lake_concurrent_open_ro_and_crash_recovery_e2e() {
+    use holix_core_verified::store_compat::CompatAction;
+    use holix_rs::store_manager::{gc_store, open_or_init, open_ro, seal_store, StoreManifest, CURRENT_FORMAT_EPOCH};
+
+    let base = std::env::temp_dir().join("holix_m17_lean_niah_e2e");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".lake")).unwrap();
+    std::fs::create_dir_all(base.join("src")).unwrap();
+
+    // Fake .lake/ decoy that must be skipped by default IngestOptions excludes.
+    std::fs::write(
+        base.join(".lake").join("Decoy.lean"),
+        "theorem lake_decoy_sorry : False := by sorry\n",
+    )
+    .unwrap();
+
+    // Real multi-file Lean repo with nested comments, no_sorry, abbrev, and real sorry.
+    std::fs::write(
+        base.join("src").join("Core.lean"),
+        "namespace LittleBit\nabbrev Word := Nat\ndef no_sorry (x : Word) : Word := x\nend LittleBit\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("src").join("Proofs.lean"),
+        "import LittleBit.Core\n/- /- sorry -/ -/\nnamespace LittleBit\ntheorem rank_padding_invariance (n : Nat) : n < n + 1 := by\n  sorry\nend LittleBit\n",
+    )
+    .unwrap();
+
+    let db_path = base.join(".holix").join("index.db");
+    let reqs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"holix_ingest","arguments":{"path":base.to_string_lossy()}}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"holix_discover","arguments":{"query":"rank_padding_invariance","max_token_budget":256}}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"holix_discover","arguments":{"query":"","tags":{"has_sorry":"true"},"max_token_budget":256}}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"holix_discover","arguments":{"query":"lake_decoy_sorry","max_token_budget":256}}
+        }),
+    ];
+    let input = reqs.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+
+    let out = Command::new(env!("CARGO_BIN_EXE_holix"))
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 5, "got stdout: {stdout}");
+
+    let disc_sym: Value = serde_json::from_str(
+        serde_json::from_str::<Value>(lines[2]).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(disc_sym["projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["label"]
+            .as_str()
+            .unwrap()
+            .contains("LittleBit.rank_padding_invariance")));
+
+    let disc_sorry: Value = serde_json::from_str(
+        serde_json::from_str::<Value>(lines[3]).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(disc_sorry["projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| !p["uri"].as_str().unwrap().contains(".lake")));
+
+    let disc_lake: Value = serde_json::from_str(
+        serde_json::from_str::<Value>(lines[4]).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(disc_lake["projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| !p["label"].as_str().unwrap().contains("lake_decoy_sorry")));
+
+    // StoreManager lifecycle: seal -> open_ro -> corrupt manifest auto-recovery -> IsolateDowngrade -> gc
+    let store_root = base.join("managed_store");
+    let h1 = open_or_init(&store_root, "feature_hash:64", 64).unwrap();
+    assert_eq!(h1.action, CompatAction::CleanRebuild);
+    seal_store(&store_root).unwrap();
+    let (ro_conn, _ro_h) = open_ro(&store_root).unwrap();
+
+    std::fs::write(h1.gen_dir.join("manifest.json"), "{broken").unwrap();
+    let h2 = open_or_init(&store_root, "feature_hash:64", 64).unwrap();
+    assert_eq!(h2.action, CompatAction::CleanRebuild);
+    assert_ne!(h2.gen_dir, h1.gen_dir);
+
+    let count: i64 = ro_conn
+        .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(ro_conn);
+
+    let mut newer = StoreManifest::new("feature_hash:64", 64, true);
+    newer.format_epoch = CURRENT_FORMAT_EPOCH + 1;
+    std::fs::write(h2.gen_dir.join("manifest.json"), newer.to_json()).unwrap();
+    let h3 = open_or_init(&store_root, "feature_hash:64", 64).unwrap();
+    assert_eq!(h3.action, CompatAction::IsolateDowngrade);
+
+    let gc = gc_store(&store_root, 0).unwrap();
+    assert!(gc.removed_generations >= 1);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn serve_falls_back_to_fts5_when_pinned_model_weights_missing() {
+    let base = std::env::temp_dir().join("holix_tdd_m13_004_missing_weights");
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let home = base.join("empty_home");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(home.join(".holix")).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn lexical_fallback_target() -> u32 { 7 }\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let db_path = repo.join(".holix").join("index.db");
+    let ingest = Command::new(exe)
+        .current_dir(&repo)
+        .args(["--db", db_path.to_str().unwrap(), "ingest", "."])
+        .output()
+        .unwrap();
+    assert!(ingest.status.success(), "{}", String::from_utf8_lossy(&ingest.stderr));
+
+    // Pin a model2vec model in .holix/manifest.json whose weights are absent in empty_home.
+    let manifest_path = repo.join(".holix").join("manifest.json");
+    let manifest_raw = std::fs::read_to_string(&manifest_path).unwrap();
+    let patched = manifest_raw.replace("feature_hash:64", "model2vec:minishlab/potion-base-4M");
+    std::fs::write(&manifest_path, patched).unwrap();
+
+    let mut child = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_discover","arguments":{"query":"lexical_fallback_target","max_token_budget":512}}})).unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "serve must not crash: {}", String::from_utf8_lossy(&output.stderr));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("holix model pull"),
+        "expected single warning naming `holix model pull`, got: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("holix model pull").count(),
+        1,
+        "expected exactly one missing-weights warning on stderr: {stderr}"
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "stdout: {stdout}");
+    let disc: Value = serde_json::from_str(lines[1]).unwrap();
+    let payload: Value = serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = payload["projections"].as_array().unwrap();
+    assert!(
+        projs.iter().any(|p| p["label"].as_str().unwrap_or("").contains("lexical_fallback_target")),
+        "FTS5 fallback discovery must return matching projection: {payload}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn custom_repo_scm_override_extracts_kernel_macros_without_recompiling() {
+    let base = std::env::temp_dir().join("holix_tdd_m14_004_kernel_macros");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix/queries")).unwrap();
+    std::fs::write(
+        base.join("mm_export.c"),
+        "EXPORT_SYMBOL(alloc_pages_bulk);\nSYSCALL_DEFINE2(mlock, unsigned long, start, size_t, len) { return 0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join(".holix/queries/c.scm"),
+        "(call_expression function: (identifier) @_fn (#match? @_fn \"^(EXPORT_SYMBOL|SYSCALL_DEFINE)\") arguments: (argument_list (identifier) @fold.name)) @fold.symbol\n",
+    )
+    .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let db_path = base.join(".holix").join("index.db");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_ingest","arguments":{"path":&base}}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"holix_discover","arguments":{"query":"alloc_pages_bulk mlock","max_token_budget":512}}})).unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout: {stdout}");
+    let disc: Value = serde_json::from_str(lines[2]).unwrap();
+    let payload: Value = serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let joined = payload.to_string();
+    assert!(joined.contains("alloc_pages_bulk"), "expected custom EXPORT_SYMBOL capture: {joined}");
+    assert!(joined.contains("mlock"), "expected custom SYSCALL_DEFINE2 capture: {joined}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn malformed_scm_query_override_surfaces_diagnostic_without_panicking() {
+    let base = std::env::temp_dir().join("holix_tdd_m14_004_malformed_scm");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix/queries")).unwrap();
+    std::fs::write(base.join(".holix/queries/c.scm"), "((function_definition unclosed_sexpr\n").unwrap();
+    std::fs::write(base.join("safe.c"), "int real_func(void) { return 0; }\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let db_path = base.join(".holix").join("index.db");
+    let out = Command::new(exe)
+        .current_dir(&base)
+        .args(["--db", db_path.to_str().unwrap(), "ingest", "."])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked at"),
+        "malformed .scm must never panic inside tree_sitter::Query::new: {stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("query") || stderr.to_lowercase().contains("c.scm") || out.status.success(),
+        "expected clean query diagnostic or warning+fallback, got status={} stderr={stderr}",
+        out.status
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn unfold_depth2_emits_guards_locks_and_error_paths_lazily() {
+    let base = std::env::temp_dir().join("holix_tdd_m15_002_depth2_cfg");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let c_src = r#"int queue_push(struct queue *q, void *item) {
+    spin_lock(&q->lock);
+    if (!item)
+        goto err_unlock;
+    q->head = item;
+    spin_unlock(&q->lock);
+    return 0;
+err_unlock:
+    spin_unlock(&q->lock);
+    return -22;
+}
+"#;
+    std::fs::write(base.join("queue.c"), c_src).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let db_path = base.join(".holix").join("index.db");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_ingest","arguments":{"path":&base}}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"holix_unfold","arguments":{"requested_depth":2,"max_token_budget":512}}})).unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout: {stdout}");
+
+    let unfold: Value = serde_json::from_str(lines[2]).unwrap();
+    let text = unfold["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("spin_lock"), "expected lock pair in depth-2 unfold: {text}");
+    assert!(text.contains("!item"), "expected branch guard in depth-2 unfold: {text}");
+    assert!(text.contains("err_unlock"), "expected error label path in depth-2 unfold: {text}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -74,7 +74,14 @@ fn err_resp(id: Value, code: i32, message: impl Into<String>) -> JsonRpcResponse
     }
 }
 
-pub(crate) fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+pub(crate) fn collect_files_with_options(
+    path: &Path,
+    out: &mut Vec<PathBuf>,
+    opts: &holix_rs::ingest::IngestOptions,
+) -> std::io::Result<()> {
+    if holix_rs::ingest::should_exclude_path(path, opts) {
+        return Ok(());
+    }
     if path.is_file() {
         out.push(path.to_path_buf());
         return Ok(());
@@ -83,15 +90,17 @@ pub(crate) fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Res
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let p = entry.path();
-            if p.file_name().is_some_and(|n| {
-                n == ".holix" || n == "target" || n == ".lake" || n == ".git" || n == "HolixGenerated"
-            }) {
+            if p.file_name().is_some_and(|n| n == "HolixGenerated") {
                 continue;
             }
-            collect_files(&p, out)?;
+            collect_files_with_options(&p, out, opts)?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    collect_files_with_options(path, out, &holix_rs::ingest::IngestOptions::default())
 }
 
 /// Normalizes `file_path` to a workspace-root-relative forward-slash URI when inside `workspace_root`,
@@ -179,7 +188,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
-        .filter(|e| matches!(e.as_str(), "csv" | "xlsx" | "eml"))
+        .filter(|e| matches!(e.as_str(), "csv" | "xlsx" | "eml" | "lean"))
     {
         holix_rs::ingest_bytes(
             snap,
@@ -232,11 +241,12 @@ pub(crate) fn ingest_single_file_into_snapshot(
     Ok(())
 }
 
-/// Ingests a file or directory into `snap`, normalizing URIs relative to `workspace_root` when inside it.
-pub(crate) fn ingest_path_into_snapshot_in_root(
+/// Ingests a file or directory into `snap`, skipping excluded globs and unchanged files.
+pub(crate) fn ingest_path_into_snapshot_with_options(
     snap: &mut IndexSnapshot,
     target: &Path,
     workspace_root: Option<&Path>,
+    opts: &holix_rs::ingest::IngestOptions,
 ) -> Result<(usize, usize), String> {
     if !target.exists() {
         return Err(format!("path does not exist: {}", target.display()));
@@ -247,25 +257,52 @@ pub(crate) fn ingest_path_into_snapshot_in_root(
         }
     }
     let mut files = Vec::new();
-    collect_files(target, &mut files).map_err(|e| e.to_string())?;
+    collect_files_with_options(target, &mut files, opts).map_err(|e| e.to_string())?;
     files.sort();
+    ingest_paths_into_snapshot(snap, &files, workspace_root, opts)
+}
 
+/// Selectively ingests an explicit `&[PathBuf]` subset into `snap` without scanning directories.
+pub fn ingest_paths_into_snapshot(
+    snap: &mut IndexSnapshot,
+    paths: &[PathBuf],
+    workspace_root: Option<&Path>,
+    opts: &holix_rs::ingest::IngestOptions,
+) -> Result<(usize, usize), String> {
     let mut ingested = 0usize;
     let mut skipped = 0usize;
 
-    for file_path in files {
-        let uri = normalize_asset_uri(&file_path, workspace_root);
-        let bytes = std::fs::read(&file_path).map_err(|e| e.to_string())?;
-        if bytes.is_empty() {
+    for file_path in paths {
+        if holix_rs::ingest::should_exclude_path(file_path, opts) {
             continue;
         }
-        let hash = content_hash_64(&bytes);
+        let uri = normalize_asset_uri(file_path, workspace_root);
+        let meta = std::fs::metadata(file_path).map_err(|e| e.to_string())?;
+        let file_len = meta.len();
+        if file_len == 0 {
+            continue;
+        }
+        let mtime_ms = crate::sync::file_mtime_ms(file_path);
         let existing_id = snap
             .assets
             .values()
             .find(|(a, _)| a.uri == uri)
             .map(|(a, _)| a.asset_id);
 
+        if let Some(aid) = existing_id {
+            if let Some((asset, _)) = snap.assets.get(&aid) {
+                if mtime_ms > 0 && asset.mtime_ms == mtime_ms && asset.payload_len == file_len {
+                    skipped += 1;
+                    continue;
+                }
+            }
+        }
+
+        let bytes = std::fs::read(file_path).map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            continue;
+        }
+        let hash = content_hash_64(&bytes);
         if let Some(aid) = existing_id {
             if snap.is_unchanged(aid, hash) {
                 skipped += 1;
@@ -274,12 +311,25 @@ pub(crate) fn ingest_path_into_snapshot_in_root(
             snap.drop_asset(aid);
         }
 
-        let mtime_ms = crate::sync::file_mtime_ms(&file_path);
-        ingest_single_file_into_snapshot(snap, &file_path, uri, existing_id, &bytes, mtime_ms)?;
+        ingest_single_file_into_snapshot(snap, file_path, uri, existing_id, &bytes, mtime_ms)?;
         ingested += 1;
     }
 
     Ok((ingested, skipped))
+}
+
+/// Ingests a file or directory into `snap`, normalizing URIs relative to `workspace_root` when inside it.
+pub(crate) fn ingest_path_into_snapshot_in_root(
+    snap: &mut IndexSnapshot,
+    target: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<(usize, usize), String> {
+    ingest_path_into_snapshot_with_options(
+        snap,
+        target,
+        workspace_root,
+        &holix_rs::ingest::IngestOptions::default(),
+    )
 }
 
 /// Ingests a file or directory into `snap`, skipping unchanged content hashes.
@@ -785,20 +835,84 @@ pub(crate) fn handle_federated_tool_call(
                 .unwrap_or(false);
             fed.local.ensure_loaded()?;
             let db_path = fed.local.db_path.clone();
-            let old_proj_ids: Vec<u32> = fed.local.cache.snap.projections.keys().copied().collect();
+            let old_proj_ids: std::collections::HashSet<u32> =
+                fed.local.cache.snap.projections.keys().copied().collect();
+            let old_assets: std::collections::HashMap<u64, u64> = fed
+                .local
+                .cache
+                .snap
+                .assets
+                .iter()
+                .map(|(&aid, (_, h))| (aid, *h))
+                .collect();
             let (ingested, skipped) =
                 ingest_path_into_snapshot(&mut fed.local.cache.snap, Path::new(target))?;
-            save_snapshot(&db_path, &fed.local.cache.snap).map_err(|e| format!("{e:?}"))?;
+            let removed_asset_ids: Vec<u64> = old_assets
+                .keys()
+                .copied()
+                .filter(|aid| !fed.local.cache.snap.assets.contains_key(aid))
+                .collect();
+            let dirty_asset_ids: Vec<u64> = fed
+                .local
+                .cache
+                .snap
+                .assets
+                .iter()
+                .filter(|(aid, (_, h))| old_assets.get(aid) != Some(h))
+                .map(|(&aid, _)| aid)
+                .collect();
+            let removed: Vec<u32> = old_proj_ids
+                .iter()
+                .copied()
+                .filter(|pid| !fed.local.cache.snap.projections.contains_key(pid))
+                .collect();
+            holix_rs::persist::save_snapshot_delta(
+                &db_path,
+                &fed.local.cache.snap,
+                &removed_asset_ids,
+                &dirty_asset_ids,
+                &removed,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             fed.local.cache.refresh_after_save(&db_path)?;
             let vectors = if no_semantic {
                 0
             } else {
-                let removed: Vec<u32> = old_proj_ids
-                    .into_iter()
-                    .filter(|pid| !fed.local.cache.snap.projections.contains_key(pid))
+                let changed: Vec<u32> = fed
+                    .local
+                    .cache
+                    .snap
+                    .projections
+                    .keys()
+                    .copied()
+                    .filter(|pid| !old_proj_ids.contains(pid))
                     .collect();
-                crate::sync_router_from_snapshot(&db_path, &fed.local.cache.snap, &removed, false)?
-                    .1
+                if let Some(router) = fed.local.cache.router.as_mut() {
+                    let count = crate::sync_router_delta(
+                        router,
+                        &fed.local.cache.snap,
+                        &changed,
+                        &removed,
+                    )?;
+                    let vdb_path = db_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("router.vdb");
+                    let delta_path = PathBuf::from(format!("{}.delta", vdb_path.display()));
+                    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                    fed.local.cache.router_stamp = Some((mtime(&vdb_path), mtime(&delta_path)));
+                    count
+                } else {
+                    let count = crate::sync_router_delta_at_path(
+                        &db_path,
+                        &fed.local.cache.snap,
+                        &changed,
+                        &removed,
+                    )?
+                    .1;
+                    fed.local.cache.refresh_router(&db_path);
+                    count
+                }
             };
             Ok(json!({
                 "ingested": ingested,
@@ -1123,11 +1237,42 @@ pub(crate) fn handle_federated_tool_call(
                     .ok_or_else(|| "unfold budget failed".to_string())?;
                     total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
                     for p in &bundle.projections {
-                        items.push(projection_item_json(
+                        let mut item = projection_item_json(
                             repo,
                             p,
                             Some(p.unfolded_tokens(depth as usize)),
-                        ));
+                        );
+                        if depth >= 2 {
+                            if let (
+                                Some(asset),
+                                holix_core_verified::coords::Coordinate::TextRange {
+                                    start_char,
+                                    end_char,
+                                },
+                            ) = (repo.cache.store.asset(p.asset_id), p.coord)
+                            {
+                                let candidate_path = std::path::Path::new(&asset.uri);
+                                let resolved = if candidate_path.is_absolute() {
+                                    candidate_path.to_path_buf()
+                                } else {
+                                    repo.root
+                                        .join(candidate_path)
+                                };
+                                if let Ok(raw) = std::fs::read_to_string(&resolved) {
+                                    let cfg = holix_rs::ast_queries::extract_depth2_control_flow(
+                                        &raw,
+                                        start_char as usize,
+                                        end_char as usize,
+                                    );
+                                    if !cfg.is_empty() {
+                                        if let Some(obj) = item.as_object_mut() {
+                                            obj.insert("control_flow".to_string(), json!(cfg));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        items.push(item);
                     }
                 }
             }
@@ -2074,6 +2219,14 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
+    if let Some(pinned) = crate::model_cfg::read_pinned_manifest(db_path) {
+        if pinned.embedder_id != "feature_hash:64" {
+            let (_embedder, warning) = crate::model_cfg::load_embedder_offline(&pinned.embedder_id);
+            if let Some(w) = warning {
+                eprintln!("{w}");
+            }
+        }
+    }
     let mut fed = FederatedCache::new(db_path);
     for line_res in reader.lines() {
         let line = line_res?;
@@ -2131,4 +2284,57 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
         writer.flush()?;
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use holix_rs::ingest::{missing_uris, IngestOptions};
+    use holix_rs::persist::save_snapshot_delta;
+
+    #[test]
+    fn subset_ingest_missing_uris_and_ingest_paths_only_indexes_selected_files() {
+        let base = std::env::temp_dir().join("holix_m17_subset_ingest_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".holix")).unwrap();
+        let db_path = base.join(".holix").join("index.db");
+        let delta_path = base.join(".holix").join("router.vdb.delta");
+
+        let mut files = Vec::new();
+        let mut uris = Vec::new();
+        for i in 0..5 {
+            let p = base.join(format!("mod_{i}.rs"));
+            std::fs::write(&p, format!("pub fn subset_fn_{i}() -> u32 {{ {i} }}\n")).unwrap();
+            files.push(p);
+            uris.push(format!("mod_{i}.rs"));
+        }
+
+        let mut snap = IndexSnapshot::default();
+        let missing_two = missing_uris(&snap, &uris[1..=2]);
+        assert_eq!(missing_two, vec!["mod_1.rs".to_string(), "mod_2.rs".to_string()]);
+
+        let delta_before = std::fs::metadata(&delta_path).map(|m| m.len()).unwrap_or(0);
+        let opts = IngestOptions::default();
+        let (ingested, skipped) =
+            ingest_paths_into_snapshot(&mut snap, &files[1..=2], Some(&base), &opts).unwrap();
+        assert_eq!(ingested, 2);
+        assert_eq!(skipped, 0);
+
+        let dirty: Vec<u64> = snap.assets.keys().copied().collect();
+        let changed: Vec<u32> = snap.projections.keys().copied().collect();
+        save_snapshot_delta(&db_path, &snap, &[], &dirty, &[]).unwrap();
+        crate::sync_router_delta_at_path(&db_path, &snap, &changed, &[]).unwrap();
+
+        let loaded = load_snapshot_readonly(&db_path).unwrap();
+        assert_eq!(loaded.assets.len(), 2);
+        assert!(missing_uris(&loaded, &uris[1..=2]).is_empty());
+        assert_eq!(missing_uris(&loaded, &uris).len(), 3);
+
+        let delta_after = std::fs::metadata(&delta_path).map(|m| m.len()).unwrap_or(0);
+        let growth = delta_after.saturating_sub(delta_before);
+        assert!(growth > 0 && growth < 32 * 1024, "unexpected delta growth: {growth}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

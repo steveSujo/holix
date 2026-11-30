@@ -63,12 +63,86 @@ pub fn ingest_markdown_or_code(
         asset_id,
         modality,
         payload_len: text.len() as u64,
-        uri,
+        uri: uri.clone(),
         mtime_ms: 0,
         locator: None,
         immutable: false,
         tags: std::collections::BTreeMap::new(),
     })?;
+
+    #[cfg(feature = "ast-core")]
+    if let Some(ext) = std::path::Path::new(&uri).extension().and_then(|e| e.to_str()) {
+        if let Some(ast_lang) = crate::ast_queries::AstLang::from_extension(ext) {
+            let repo_root = std::path::Path::new(&uri)
+                .ancestors()
+                .find(|a| a.join(".holix").join("queries").is_dir())
+                .map(std::path::Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
+            let mut cache = crate::ast_queries::AstParserCache::new();
+            let res = cache.extract_captures(repo_root.as_deref(), ast_lang, text);
+            for diag in res.diagnostics {
+                eprintln!("{diag}");
+            }
+            if !res.symbols.is_empty() {
+                let mut ids = Vec::new();
+                let outline_names: Vec<&str> = res
+                    .symbols
+                    .iter()
+                    .take(12)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                let outline_proj = *next_proj_id;
+                *next_proj_id = next_proj_id.saturating_add(1);
+                let outline_label = make_projection_label(&format!(
+                    "outline: {} [{}]",
+                    uri,
+                    outline_names.join(", ")
+                ));
+                store.insert_projection(FoldedProjection {
+                    id: outline_proj,
+                    asset_id,
+                    modality,
+                    extractor_id,
+                    coord: Coordinate::TextRange {
+                        start_char: 0,
+                        end_char: text.len() as u64,
+                    },
+                    layer_tokens: vec![estimate_text_tokens(outline_label.len())],
+                    kinds: vec![TokenKind::Semantic],
+                    label: outline_label,
+                })?;
+                ids.push(outline_proj);
+
+                for sym in res.symbols {
+                    let proj_id = *next_proj_id;
+                    *next_proj_id = next_proj_id.saturating_add(1);
+                    let doc_part = sym
+                        .doc
+                        .as_deref()
+                        .map(|d| format!(" — {}", d.trim()))
+                        .unwrap_or_default();
+                    let label = make_projection_label(&format!("{}{}", sym.name, doc_part));
+                    let d0 = estimate_text_tokens(sym.name.len().max(4));
+                    let d1 = estimate_text_tokens(sym.end_byte.saturating_sub(sym.start_byte));
+                    store.insert_projection(FoldedProjection {
+                        id: proj_id,
+                        asset_id,
+                        modality,
+                        extractor_id,
+                        coord: Coordinate::TextRange {
+                            start_char: sym.start_byte as u64,
+                            end_char: sym.end_byte as u64,
+                        },
+                        layer_tokens: vec![d0, d1],
+                        kinds: vec![TokenKind::Semantic],
+                        label,
+                    })?;
+                    ids.push(proj_id);
+                }
+                return Ok(ids);
+            }
+        }
+    }
 
     let mut ids = Vec::new();
     let bytes = text.as_bytes();
@@ -530,16 +604,18 @@ pub fn ingest_yaml(
 }
 
 /// Supported source languages for Tree-sitter AST symbol slicing.
-#[cfg(feature = "tree-sitter-ast")]
+#[cfg(feature = "ast-core")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AstLanguage {
+    C,
     Rust,
     Python,
+    TypeScript,
     Markdown,
 }
 
 /// Deterministic Tree-sitter AST slicer emitting Fold Layer 1 symbol projections.
-#[cfg(feature = "tree-sitter-ast")]
+#[cfg(feature = "ast-core")]
 pub fn ingest_tree_sitter_ast(
     store: &mut IndexStore,
     asset_id: u64,
@@ -552,66 +628,58 @@ pub fn ingest_tree_sitter_ast(
     if text.is_empty() {
         return Err(IngestError::EmptyPayload);
     }
-    let mut parser = tree_sitter::Parser::new();
-    match lang {
-        AstLanguage::Rust => parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .map_err(|_| IngestError::EmptyPayload)?,
-        AstLanguage::Python => parser
-            .set_language(&tree_sitter_python::LANGUAGE.into())
-            .map_err(|_| IngestError::EmptyPayload)?,
-        AstLanguage::Markdown => parser
-            .set_language(&tree_sitter_md::LANGUAGE.into())
-            .map_err(|_| IngestError::EmptyPayload)?,
-    }
-    let Some(tree) = parser.parse(text, None) else {
-        return ingest_markdown_or_code(
-            store,
-            asset_id,
-            uri,
-            Modality::Text,
-            extractor_id,
-            text,
-            next_proj_id,
-        );
+    let ast_lang = match lang {
+        AstLanguage::C => Some(crate::ast_queries::AstLang::C),
+        AstLanguage::Rust => Some(crate::ast_queries::AstLang::Rust),
+        AstLanguage::Python => Some(crate::ast_queries::AstLang::Python),
+        AstLanguage::TypeScript => Some(crate::ast_queries::AstLang::TypeScript),
+        AstLanguage::Markdown => None,
     };
-    store.register_asset(AssetRecord {
-        asset_id,
-        modality: Modality::Text,
-        payload_len: text.len() as u64,
-        uri,
-        mtime_ms: 0,
-        locator: None,
-        immutable: false,
-        tags: std::collections::BTreeMap::new(),
-    })?;
-
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    let mut ids = Vec::new();
-    for child in root.children(&mut cursor) {
-        let start = child.start_byte();
-        let end = child.end_byte();
-        if end > start && end <= text.len() {
-            let proj_id = *next_proj_id;
-            *next_proj_id = next_proj_id.saturating_add(1);
-            store.insert_projection(FoldedProjection {
-                id: proj_id,
+    if let Some(al) = ast_lang {
+        let mut cache = crate::ast_queries::AstParserCache::new();
+        let res = cache.extract_captures(None, al, text);
+        if !res.symbols.is_empty() {
+            store.register_asset(AssetRecord {
                 asset_id,
                 modality: Modality::Text,
-                extractor_id,
-                coord: Coordinate::TextRange {
-                    start_char: start as u64,
-                    end_char: end as u64,
-                },
-                layer_tokens: vec![estimate_text_tokens(end - start)],
-                kinds: vec![TokenKind::Semantic],
-                label: make_projection_label(text.get(start..end).unwrap_or(child.kind())),
+                payload_len: text.len() as u64,
+                uri,
+                mtime_ms: 0,
+                locator: None,
+                immutable: false,
+                tags: std::collections::BTreeMap::new(),
             })?;
-            ids.push(proj_id);
+            let mut ids = Vec::new();
+            for sym in res.symbols {
+                let proj_id = *next_proj_id;
+                *next_proj_id = next_proj_id.saturating_add(1);
+                store.insert_projection(FoldedProjection {
+                    id: proj_id,
+                    asset_id,
+                    modality: Modality::Text,
+                    extractor_id,
+                    coord: Coordinate::TextRange {
+                        start_char: sym.start_byte as u64,
+                        end_char: sym.end_byte as u64,
+                    },
+                    layer_tokens: vec![estimate_text_tokens(sym.end_byte.saturating_sub(sym.start_byte))],
+                    kinds: vec![TokenKind::Semantic],
+                    label: make_projection_label(&sym.name),
+                })?;
+                ids.push(proj_id);
+            }
+            return Ok(ids);
         }
     }
-    Ok(ids)
+    ingest_markdown_or_code(
+        store,
+        asset_id,
+        uri,
+        Modality::Text,
+        extractor_id,
+        text,
+        next_proj_id,
+    )
 }
 
 #[cfg(kani)]
@@ -638,6 +706,149 @@ fn verify_ingest_patch_no_panic() {
 
 /// Pushes an in-memory payload directly into `snap` under `logical_uri` without touching `std::fs`.
 /// Replaces any existing asset sharing `logical_uri` so repeated pushes never create duplicates.
+#[cfg(feature = "lean")]
+pub fn ingest_lean(
+    store: &mut IndexStore,
+    asset_id: u64,
+    uri: String,
+    extractor_id: u32,
+    text: &str,
+    next_proj_id: &mut u32,
+) -> Result<(Vec<u32>, bool, Vec<String>), IngestError> {
+    let slice = crate::slicers::lean::slice_lean_source(text);
+    let mut created = Vec::new();
+    if store.asset(asset_id).is_none() {
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("has_sorry".to_string(), slice.file_has_sorry.to_string());
+        if !slice.imports.is_empty() {
+            tags.insert("imports".to_string(), slice.imports.join(","));
+        }
+        store.register_asset(AssetRecord {
+            asset_id,
+            modality: Modality::Text,
+            payload_len: text.len() as u64,
+            uri: uri.clone(),
+            mtime_ms: 0,
+            locator: None,
+            immutable: false,
+            tags,
+        })?;
+    }
+
+    let outline_id = *next_proj_id;
+    *next_proj_id = next_proj_id.saturating_add(1);
+    let outline_label = format!(
+        "lean:{} | imports: {} | decls: {}",
+        uri,
+        slice.imports.join(", "),
+        slice.decls.len()
+    );
+    let outline_proj = FoldedProjection {
+        id: outline_id,
+        asset_id,
+        modality: Modality::Text,
+        extractor_id,
+        coord: Coordinate::TextRange {
+            start_char: 0,
+            end_char: text.len() as u64,
+        },
+        layer_tokens: vec![estimate_text_tokens(outline_label.len())],
+        kinds: vec![TokenKind::Semantic],
+        label: make_projection_label(&outline_label),
+    };
+    store.insert_projection(outline_proj)?;
+    created.push(outline_id);
+
+    for decl in &slice.decls {
+        let pid = *next_proj_id;
+        *next_proj_id = next_proj_id.saturating_add(1);
+        let label = format!(
+            "{} [kind={} ns={} head={} has_sorry={}] | {}",
+            decl.qualified_name,
+            decl.kind,
+            if decl.namespace.is_empty() { "-" } else { &decl.namespace },
+            if decl.head_symbol.is_empty() { "-" } else { &decl.head_symbol },
+            decl.has_sorry,
+            decl.signature_text
+        );
+        let proj = FoldedProjection {
+            id: pid,
+            asset_id,
+            modality: Modality::Text,
+            extractor_id,
+            coord: Coordinate::TextRange {
+                start_char: decl.sig_start as u64,
+                end_char: decl.sig_end as u64,
+            },
+            layer_tokens: vec![estimate_text_tokens(decl.signature_text.len())],
+            kinds: vec![TokenKind::Semantic],
+            label: make_projection_label(&label),
+        };
+        store.insert_projection(proj)?;
+        created.push(pid);
+    }
+
+    Ok((created, slice.file_has_sorry, slice.imports))
+}
+
+/// Tool-agnostic ignore configuration for directory walks and subset ingestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestOptions {
+    pub exclude_globs: Vec<String>,
+}
+
+impl Default for IngestOptions {
+    fn default() -> Self {
+        Self {
+            exclude_globs: vec![
+                ".lake".to_string(),
+                "target".to_string(),
+                ".git".to_string(),
+                "node_modules".to_string(),
+                ".holix".to_string(),
+            ],
+        }
+    }
+}
+
+/// Returns `true` when any path component or relative path matches `opts.exclude_globs`.
+pub fn should_exclude_path(path: &std::path::Path, opts: &IngestOptions) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    for pat in &opts.exclude_globs {
+        let p = pat.trim().trim_end_matches("/**").trim_end_matches('/');
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(ext) = p.strip_prefix("*.") {
+            if path.extension().and_then(|s| s.to_str()) == Some(ext) {
+                return true;
+            }
+        } else if path
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy() == p)
+            || norm.contains(&format!("/{p}/"))
+            || norm.ends_with(&format!("/{p}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the subset of `candidate_uris` not currently present in `snap.assets`.
+pub fn missing_uris(
+    snap: &crate::persist::IndexSnapshot,
+    candidate_uris: &[String],
+) -> Vec<String> {
+    let present: std::collections::HashSet<&str> =
+        snap.assets.values().map(|(a, _)| a.uri.as_str()).collect();
+    candidate_uris
+        .iter()
+        .filter(|u| !present.contains(u.as_str()))
+        .cloned()
+        .collect()
+}
+
 pub fn ingest_bytes(
     snap: &mut crate::persist::IndexSnapshot,
     logical_uri: String,
@@ -744,6 +955,17 @@ pub fn ingest_bytes(
                 ingest_csv(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
             }
             #[cfg(not(feature = "csv-xlsx"))]
+            {
+                unreachable!()
+            }
+        } else if cfg!(feature = "lean") && ext == "lean" {
+            #[cfg(feature = "lean")]
+            {
+                let (pids, _, _) =
+                    ingest_lean(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?;
+                pids
+            }
+            #[cfg(not(feature = "lean"))]
             {
                 unreachable!()
             }
@@ -1556,6 +1778,145 @@ stories:
         assert_eq!(
             snap.assets[&aid2].0.locator.as_deref(),
             Some("s3://workspace/v2")
+        );
+    }
+
+    #[test]
+    fn ast_bundle_compiles_with_no_default_features_zero_dep() {
+        let mut store = IndexStore::new();
+        let mut next_pid = 1u32;
+        // Unknown extension must fall back cleanly to line/indentation slicing with zero AST deps.
+        let xyz_pids = ingest_markdown_or_code(
+            &mut store,
+            1,
+            "notes/custom.xyz".to_string(),
+            Modality::Text,
+            1,
+            "section_alpha:\n  detail_one\n  detail_two\n",
+            &mut next_pid,
+        )
+        .unwrap();
+        assert!(!xyz_pids.is_empty());
+
+        // Native Lean slicer must stay pure Rust even when all C tree-sitter features are disabled.
+        let mut lean_store = IndexStore::new();
+        let mut lean_pid = 1u32;
+        let lean_pids = ingest_markdown_or_code(
+            &mut lean_store,
+            2,
+            "formal/Demo.lean".to_string(),
+            Modality::Text,
+            1,
+            "namespace Demo\ntheorem t : 1 = 1 := rfl\nend Demo\n",
+            &mut lean_pid,
+        )
+        .unwrap();
+        assert!(!lean_pids.is_empty());
+
+        // Manifest check: ast-bundle must never pull arborium-lean.
+        let cargo_toml = include_str!("../Cargo.toml");
+        assert!(
+            cargo_toml.contains("ast-bundle"),
+            "TASK-M14-001: ast-bundle feature not defined in holix-rs/Cargo.toml"
+        );
+        assert!(
+            !cargo_toml.contains("arborium-lean"),
+            "ast-bundle must exclude arborium-lean in favor of native Lean slicer"
+        );
+    }
+
+    #[test]
+    fn scm_resolver_prefers_repo_override_then_user_then_embedded() {
+        let base = std::env::temp_dir().join("holix_tdd_m14_002_scm_override");
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let home = base.join("home");
+        std::fs::create_dir_all(repo.join(".holix/queries")).unwrap();
+        std::fs::create_dir_all(home.join(".holix/queries")).unwrap();
+
+        std::fs::write(
+            repo.join(".holix/queries/c.scm"),
+            "(declaration declarator: (init_declarator declarator: (identifier) @fold.name)) @fold.symbol\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".holix/queries/c.scm"),
+            "(struct_specifier name: (type_identifier) @fold.name) @fold.symbol\n",
+        )
+        .unwrap();
+
+        let c_file = repo.join("mm.c");
+        let md_file = repo.join("README.md");
+        let c_src = "int repo_override_decl = 1;\nint real_fn(void) { return 0; }\n";
+        let md_src = "# Doc\nMarkdown summary.\n";
+        std::fs::write(&c_file, c_src).unwrap();
+        std::fs::write(&md_file, md_src).unwrap();
+
+        let (resolved_repo, origin_repo) =
+            crate::ast_queries::resolve_scm_source(Some(&repo), crate::ast_queries::AstLang::C);
+        assert_eq!(origin_repo, "repo");
+        assert!(resolved_repo.contains("repo_override_decl") || resolved_repo.contains("init_declarator"));
+
+        let mut store = IndexStore::new();
+        let mut next_pid = 1u32;
+        let c_pids = ingest_markdown_or_code(
+            &mut store,
+            1,
+            c_file.to_string_lossy().into_owned(),
+            Modality::Text,
+            1,
+            c_src,
+            &mut next_pid,
+        )
+        .unwrap();
+        let md_pids = ingest_markdown_or_code(
+            &mut store,
+            2,
+            md_file.to_string_lossy().into_owned(),
+            Modality::Text,
+            1,
+            md_src,
+            &mut next_pid,
+        )
+        .unwrap();
+
+        let labels: Vec<&str> = store
+            .projections()
+            .iter()
+            .filter(|p| c_pids.contains(&p.id))
+            .map(|p| p.label.as_str())
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.contains("repo_override_decl")),
+            "repo .holix/queries/c.scm must override user/embedded queries: {labels:?}"
+        );
+        assert!(!md_pids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scm_captures_emit_depth0_skeleton_depth1_symbols_and_edges() {
+        let mut store = IndexStore::new();
+        let mut next_pid = 1u32;
+        let rs_src = "/// Compute value using helper.\npub fn calc_value(x: i32) -> i32 {\n    helper_step(x)\n}\n\nfn helper_step(v: i32) -> i32 {\n    v + 1\n}\n";
+        let pids = ingest_markdown_or_code(
+            &mut store,
+            1,
+            "src/calc.rs".to_string(),
+            Modality::Text,
+            1,
+            rs_src,
+            &mut next_pid,
+        )
+        .unwrap();
+        assert!(pids.len() >= 2, "expected multiple symbol projections");
+        assert!(
+            store
+                .projections()
+                .iter()
+                .any(|p| p.label.contains("calc_value") && p.unfolded_tokens(1).is_some()),
+            "expected calc_value projection with depth-1 layer tokens"
         );
     }
 }
