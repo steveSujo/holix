@@ -482,14 +482,18 @@ fn main() {
         Commands::Model { command } => match command {
             ModelCommands::Pull { name } => {
                 let canonical = model_cfg::resolve_model_alias(&name);
-                if let Some(dir) = model_cfg::local_model_dir(&canonical) {
-                    if let Err(e) = std::fs::create_dir_all(&dir) {
-                        eprintln!("holix: failed to prepare {}: {e}", dir.display());
-                        std::process::exit(1);
-                    }
-                    println!("holix: model cache path={} id={canonical}", dir.display());
-                } else {
+                if canonical == "feature_hash:64" {
                     println!("holix: built-in embedder id={canonical}");
+                } else {
+                    match model_cfg::pull_model_weights(&canonical) {
+                        Ok(dir) => {
+                            println!("holix: model cache path={} id={canonical}", dir.display());
+                        }
+                        Err(e) => {
+                            eprintln!("holix: model pull error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
             ModelCommands::List => {
@@ -501,7 +505,15 @@ fn main() {
                     if let Ok(entries) = std::fs::read_dir(&dir) {
                         for entry in entries.flatten() {
                             if entry.path().is_dir() {
-                                println!("cached: {}", entry.file_name().to_string_lossy());
+                                let status = if model_cfg::is_model_complete(&entry.path()) {
+                                    "ready"
+                                } else {
+                                    "incomplete"
+                                };
+                                println!(
+                                    "cached: {} ({status})",
+                                    entry.file_name().to_string_lossy()
+                                );
                             }
                         }
                     }

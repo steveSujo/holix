@@ -1642,3 +1642,216 @@ err_unlock:
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Ok,
+        NotFoundWeights,
+        TruncatedWeights,
+    }
+
+    let spawn_server = |mode: Mode| -> (u16, Arc<AtomicBool>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_auth = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let auth_srv = Arc::clone(&saw_auth);
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("Authorization: Bearer hf-test-tok")
+                            || req.contains("authorization: Bearer hf-test-tok")
+                        {
+                            auth_srv.store(true, Ordering::Relaxed);
+                        }
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        if path.ends_with("config.json") {
+                            let body = b"{\"hidden_dim\":4}";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else if path.ends_with("modules.json") {
+                            let body = b"[]";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else if path.ends_with("tokenizer.json") {
+                            let body = b"{\"version\":\"1.0\"}";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else if path.ends_with("model.safetensors") {
+                            match mode {
+                                Mode::Ok => {
+                                    let body = b"SAFETENS";
+                                    let hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes());
+                                    let _ = stream.write_all(body);
+                                }
+                                Mode::NotFoundWeights => {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                                    );
+                                }
+                                Mode::TruncatedWeights => {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nPART",
+                                    );
+                                }
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, saw_auth, handle)
+    };
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+
+    // 1. 404 on model.safetensors must exit non-zero and leave zero directories behind.
+    {
+        let base = std::env::temp_dir().join(format!("holix_pull_404_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (port, stop, _, handle) = spawn_server(Mode::NotFoundWeights);
+        let out = Command::new(exe)
+            .args(["model", "pull", "code"])
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .env("HF_ENDPOINT", format!("http://127.0.0.1:{port}"))
+            .output()
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(!out.status.success(), "expected non-zero exit on 404");
+        let models_dir = base.join(".holix").join("models");
+        let entries: Vec<_> = std::fs::read_dir(&models_dir)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(entries.is_empty(), "expected no leftover model or staging dirs, got: {entries:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // 2. Truncated response (Content-Length mismatch) must exit non-zero and leave zero directories behind.
+    {
+        let base = std::env::temp_dir().join(format!("holix_pull_trunc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (port, stop, _, handle) = spawn_server(Mode::TruncatedWeights);
+        let out = Command::new(exe)
+            .args(["model", "pull", "code"])
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .env("HF_ENDPOINT", format!("http://127.0.0.1:{port}"))
+            .output()
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(!out.status.success(), "expected non-zero exit on truncated download");
+        let models_dir = base.join(".holix").join("models");
+        let entries: Vec<_> = std::fs::read_dir(&models_dir)
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(entries.is_empty(), "expected no leftover model or staging dirs, got: {entries:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // 3. Incomplete dir is flagged by `list` and replaced atomically by `pull`, forwarding HF_TOKEN.
+    {
+        let base = std::env::temp_dir().join(format!("holix_pull_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let model_dir = base
+            .join(".holix")
+            .join("models")
+            .join("minishlab--potion-code-16M-v2");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        let list_incomplete = Command::new(exe)
+            .args(["model", "list"])
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .output()
+            .unwrap();
+        assert!(list_incomplete.status.success());
+        let list_txt = String::from_utf8_lossy(&list_incomplete.stdout);
+        assert!(
+            list_txt.contains("minishlab--potion-code-16M-v2 (incomplete)"),
+            "expected incomplete marker, got: {list_txt}"
+        );
+
+        let (port, stop, saw_auth, handle) = spawn_server(Mode::Ok);
+        let pull_out = Command::new(exe)
+            .args(["model", "pull", "code"])
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .env("HF_ENDPOINT", format!("http://127.0.0.1:{port}"))
+            .env("HF_TOKEN", "hf-test-tok")
+            .output()
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(
+            pull_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&pull_out.stderr)
+        );
+        assert!(saw_auth.load(Ordering::Relaxed), "expected HF_TOKEN Authorization header");
+        for f in ["config.json", "modules.json", "tokenizer.json", "model.safetensors"] {
+            assert!(model_dir.join(f).is_file(), "missing {f}");
+        }
+
+        let list_ready = Command::new(exe)
+            .args(["model", "list"])
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .output()
+            .unwrap();
+        let list_ready_txt = String::from_utf8_lossy(&list_ready.stdout);
+        assert!(
+            list_ready_txt.contains("minishlab--potion-code-16M-v2 (ready)"),
+            "expected ready marker, got: {list_ready_txt}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
