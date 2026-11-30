@@ -16,25 +16,31 @@ default = ["sqlite", "semantic"]
 sqlite = ["dep:rusqlite"]
 csv-xlsx = ["dep:calamine"]
 email = []
+lean = []
 pdf = ["dep:lopdf"]
 semantic = ["dep:orion-vdb"]
-tree-sitter-ast = [
-    "dep:tree-sitter",
-    "dep:tree-sitter-rust",
-    "dep:tree-sitter-python",
-    "dep:tree-sitter-md",
-]
+model2vec = ["semantic", "dep:model2vec-rs"]
+ast-core = ["dep:tree-sitter", "dep:tree-sitter-language"]
+lang-c = ["ast-core", "dep:arborium-c"]
+lang-rust = ["ast-core", "dep:arborium-rust"]
+lang-python = ["ast-core", "dep:arborium-python"]
+lang-typescript = ["ast-core", "dep:arborium-typescript"]
+ast-bundle = ["lang-c", "lang-rust", "lang-python", "lang-typescript"]
+tree-sitter-ast = ["ast-bundle"]
 
 [dependencies]
-holix-core-verified = { version = "1.4.0", path = "../holix-core-verified" }
+holix-core-verified = { version = "1.5.0", path = "../holix-core-verified" }
 lopdf = { version = "0.47.0", default-features = false, optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 calamine = { version = "0.38", optional = true }
 orion-vdb = { version = "0.3.0", optional = true }
+model2vec-rs = { version = "0.5.1", default-features = false, features = ["local-only", "fancy-regex"], optional = true }
 tree-sitter = { version = "0.27", optional = true }
-tree-sitter-rust = { version = "0.24", optional = true }
-tree-sitter-python = { version = "0.25", optional = true }
-tree-sitter-md = { version = "0.5", optional = true }
+tree-sitter-language = { version = "0.1", optional = true }
+arborium-c = { version = "2.18.2", optional = true }
+arborium-rust = { version = "2.18.2", optional = true }
+arborium-python = { version = "2.18.2", optional = true }
+arborium-typescript = { version = "2.18.2", optional = true }
 
 [lints]
 workspace = true
