@@ -772,12 +772,16 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     let bin = env!("CARGO_BIN_EXE_holix");
     assert!(Command::new(bin)
         .args(["ingest", "."])
+        .env("USERPROFILE", &base)
+        .env("HOME", &base)
         .current_dir(&mount_dir)
         .status()
         .unwrap()
         .success());
     assert!(Command::new(bin)
         .args(["ingest", "."])
+        .env("USERPROFILE", &base)
+        .env("HOME", &base)
         .current_dir(&local_dir)
         .status()
         .unwrap()
@@ -786,6 +790,8 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
     // Mount mount_docs into local_dir via `holix mount`
     assert!(Command::new(bin)
         .args(["mount", "docs", mount_dir.to_str().unwrap()])
+        .env("USERPROFILE", &base)
+        .env("HOME", &base)
         .current_dir(&local_dir)
         .status()
         .unwrap()
@@ -860,6 +866,8 @@ fn niah_benchmark_measures_recall_at_budget_and_self_heal() {
         });
         let mut hchild = Command::new(bin)
             .arg("serve")
+            .env("USERPROFILE", &base)
+            .env("HOME", &base)
             .current_dir(&local_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
