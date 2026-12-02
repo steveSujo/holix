@@ -573,6 +573,133 @@ pub(crate) fn sync_router_delta(
     )
 }
 
+const EMBED_FILLER_TOKENS: &[&str] = &[
+    "pub",
+    "fn",
+    "def",
+    "mut",
+    "self",
+    "unwrap",
+    "clone",
+    "len",
+    "to_string",
+];
+const MAX_EMBED_CALL_TOKENS: usize = 8;
+
+/// Formats `<file_stem> <parent_name> <symbol_name> <doc_text> <deduped_filtered_calls>`
+/// for `blink-code-16m-256`, stripping syntax/stdlib filler and capping calls at `<= 8`.
+pub(crate) fn format_embed_text(
+    file_stem: &str,
+    parent_name: Option<&str>,
+    symbol_name: &str,
+    doc_text: Option<&str>,
+    calls: &[String],
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let stem = file_stem.trim();
+    if !stem.is_empty() {
+        parts.push(stem.to_string());
+    }
+    if let Some(parent) = parent_name.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(parent.to_string());
+    }
+    let sym = symbol_name.trim();
+    if !sym.is_empty() {
+        parts.push(sym.to_string());
+    }
+    if let Some(doc) = doc_text.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(doc.to_string());
+    }
+    let mut seen_calls = std::collections::HashSet::new();
+    let mut kept = 0usize;
+    for call in calls {
+        let token = call.trim();
+        if token.is_empty() || EMBED_FILLER_TOKENS.contains(&token) {
+            continue;
+        }
+        if seen_calls.insert(token) {
+            parts.push(token.to_string());
+            kept += 1;
+            if kept >= MAX_EMBED_CALL_TOKENS {
+                break;
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn extract_calls_for_projection(
+    snap: &IndexSnapshot,
+    proj: &holix_rs::store::FoldedProjection,
+) -> Vec<String> {
+    if proj.label.starts_with("outline:") {
+        return Vec::new();
+    }
+    let holix_core_verified::coords::Coordinate::TextRange {
+        start_char,
+        end_char,
+    } = proj.coord
+    else {
+        return Vec::new();
+    };
+    let Some(asset) = snap.assets.get(&proj.asset_id) else {
+        return Vec::new();
+    };
+    let path = std::path::Path::new(&asset.0.uri);
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return Vec::new();
+    };
+    let Some(lang) = holix_rs::ast_queries::AstLang::from_extension(ext) else {
+        return Vec::new();
+    };
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut cache = holix_rs::ast_queries::AstParserCache::new();
+    let res = cache.extract_captures(None, lang, &src);
+    let sb = start_char as usize;
+    let eb = end_char as usize;
+    res.symbols
+        .into_iter()
+        .find(|s| s.start_byte == sb && s.end_byte == eb)
+        .map(|s| s.calls)
+        .unwrap_or_default()
+}
+
+/// Builds ephemeral embed text from `proj` and `snap` without mutating `proj.label`.
+pub(crate) fn build_embed_text(
+    snap: &IndexSnapshot,
+    proj: &holix_rs::store::FoldedProjection,
+) -> String {
+    if proj.label.starts_with("outline:") {
+        return proj.label.clone();
+    }
+    let file_stem = snap
+        .assets
+        .get(&proj.asset_id)
+        .and_then(|a| {
+            std::path::Path::new(&a.0.uri)
+                .file_stem()
+                .and_then(|s| s.to_str())
+        })
+        .unwrap_or("");
+    let (head, doc_text) = match proj.label.split_once(" — ") {
+        Some((h, d)) => (h.trim(), Some(d.trim())),
+        None => (proj.label.trim(), None),
+    };
+    let (parent_name, symbol_name) = match head.split_once("::") {
+        Some((p, s)) => (Some(p.trim()), s.trim()),
+        None => (None, head),
+    };
+    let calls = extract_calls_for_projection(snap, proj);
+    let formatted = format_embed_text(file_stem, parent_name, symbol_name, doc_text, &calls);
+    if formatted.is_empty() {
+        proj.label.clone()
+    } else {
+        formatted
+    }
+}
+
 pub(crate) fn sync_router_delta_for_embedder(
     router: &mut holix_rs::semantic::OrionRouter,
     snap: &IndexSnapshot,
@@ -588,7 +715,8 @@ pub(crate) fn sync_router_delta_for_embedder(
     let mut count = 0usize;
     for &pid in changed_proj_ids {
         if let Some(proj) = snap.projections.get(&pid) {
-            if let Ok(vec) = embedder.embed(&proj.label) {
+            let embed_text = build_embed_text(snap, proj);
+            if let Ok(vec) = embedder.embed(&embed_text) {
                 router
                     .upsert(SemanticId::new(SemanticKind::Fold, u64::from(pid)), &vec)
                     .map_err(|e| e.to_string())?;
@@ -993,5 +1121,96 @@ mod tests {
         assert_eq!(before_vdb, after_vdb, "router.vdb must not be modified on fail-closed error");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_embed_text_formats_file_parent_symbol_doc_and_filtered_calls() {
+        use std::collections::BTreeMap;
+        use holix_rs::ingest_bytes;
+        use holix_rs::semantic::{Embedder, FeatureHashEmbedder};
+
+        let calls = vec![
+            "pub".to_string(),
+            "fn".to_string(),
+            "unwrap".to_string(),
+            "clone".to_string(),
+            "len".to_string(),
+            "to_string".to_string(),
+            "c1".to_string(),
+            "c1".to_string(),
+            "c2".to_string(),
+            "c3".to_string(),
+            "c4".to_string(),
+            "c5".to_string(),
+            "c6".to_string(),
+            "c7".to_string(),
+            "c8".to_string(),
+            "c9".to_string(),
+        ];
+        let formatted = super::format_embed_text(
+            "router",
+            Some("OrionRouter"),
+            "open",
+            Some("Opens router cleanly."),
+            &calls,
+        );
+        assert_eq!(
+            formatted,
+            "router OrionRouter open Opens router cleanly. c1 c2 c3 c4 c5 c6 c7 c8"
+        );
+        for filler in ["pub", "fn", "unwrap", "clone", "len", "to_string", "c9"] {
+            assert!(
+                !formatted.split_whitespace().any(|w| w == filler),
+                "unexpected filler/overflow token {filler} in {formatted:?}"
+            );
+        }
+
+        // Compact display label preserved in IndexSnapshot, while embed_text distinguishes OrionRouter::open vs IndexStore::open
+        let mut snap = IndexSnapshot::default();
+        ingest_bytes(
+            &mut snap,
+            "src/router.rs".to_string(),
+            None,
+            "rs",
+            b"struct OrionRouter;\nimpl OrionRouter {\n    /// Opens router cleanly.\n    pub fn open() {}\n}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        ingest_bytes(
+            &mut snap,
+            "src/store.rs".to_string(),
+            None,
+            "rs",
+            b"struct IndexStore;\nimpl IndexStore {\n    /// Opens store cleanly.\n    pub fn open() {}\n}\n",
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let router_open = snap
+            .projections
+            .values()
+            .find(|p| p.label.starts_with("OrionRouter::open"))
+            .expect("expected OrionRouter::open projection");
+        let store_open = snap
+            .projections
+            .values()
+            .find(|p| p.label.starts_with("IndexStore::open"))
+            .expect("expected IndexStore::open projection");
+
+        assert!(
+            !router_open.label.contains("src/router.rs"),
+            "display label must stay compact: {}",
+            router_open.label
+        );
+        let et_router = super::build_embed_text(&snap, router_open);
+        let et_store = super::build_embed_text(&snap, store_open);
+        assert!(et_router.starts_with("router OrionRouter open "), "got: {et_router}");
+        assert!(et_store.starts_with("store IndexStore open "), "got: {et_store}");
+
+        let v1 = FeatureHashEmbedder.embed(&et_router).unwrap();
+        let v2 = FeatureHashEmbedder.embed(&et_store).unwrap();
+        assert_ne!(v1, v2, "vectors for OrionRouter::open and IndexStore::open must differ");
     }
 }
