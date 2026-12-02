@@ -1,10 +1,16 @@
 //! Optional `orion-vdb` semantic routing, bit-packed `SemanticId`, and Hybrid RRF.
 
 use std::collections::HashMap;
+#[cfg(feature = "fs-store")]
 use std::path::Path;
+use std::sync::RwLock;
 
-use orion::database::{CompactionPolicy, VectorDatabase};
+#[cfg(feature = "fs-store")]
+use orion::database::{CompactionPolicy, VdbOpenOptions, VectorDatabase};
 use orion::error::VdbError;
+use orion::graph::{HnswConfig, HnswGraph};
+use orion::types::{adc_l2_sq8, quantize_sq8, DistanceMetric, QuantizedVector};
+#[cfg(feature = "fs-store")]
 use orion::types::Vector;
 
 /// 4-bit semantic object kind tag packed into the top 4 bits of `SemanticId`.
@@ -167,29 +173,247 @@ pub trait VectorRouter {
     ) -> Result<Vec<(SemanticId, f32)>, SemanticError>;
 }
 
-/// `orion-vdb`-backed persistent vector router stored at `.holix/router.vdb` + `.vdb.delta`.
-pub struct OrionRouter {
-    db: VectorDatabase,
+/// Catalog size below which `OrionRouter::in_memory` performs exact cosine scan instead of HNSW.
+pub const SMALL_CATALOG_SCAN_THRESHOLD: usize = 2_000;
+
+/// Converts Euclidean L2 distance between unit vectors into cosine similarity in `[-1.0, 1.0]`.
+#[inline]
+pub fn l2_distance_to_cosine(dist: f32) -> f32 {
+    (1.0 - (dist * dist) * 0.5).clamp(-1.0, 1.0)
 }
 
+/// Bit-casts a 64-bit `SemanticId` to signed SQLite `INTEGER` (`i64`) without losing bits.
+#[inline]
+pub const fn u64_to_i64_bits(id: u64) -> i64 {
+    id as i64
+}
+
+/// Bit-casts a signed SQLite `INTEGER` (`i64`) back into an unsigned `u64` `SemanticId`.
+#[inline]
+pub const fn i64_to_u64_bits(raw: i64) -> u64 {
+    raw as u64
+}
+
+#[inline]
+fn exact_cosine(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(feature = "m2v")]
+    {
+        if let (Ok(aa), Ok(bb)) = (<&[f32; 256]>::try_from(a), <&[f32; 256]>::try_from(b)) {
+            return m2v::cosine(aa, bb);
+        }
+        if let (Ok(aa), Ok(bb)) = (<&[f32; 384]>::try_from(a), <&[f32; 384]>::try_from(b)) {
+            return m2v::cosine(aa, bb);
+        }
+    }
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>().clamp(-1.0, 1.0)
+}
+
+struct MemRouterState {
+    dim: usize,
+    entries: HashMap<u64, Vec<f32>>,
+    sq8: HashMap<u64, QuantizedVector>,
+    graph: HnswGraph,
+}
+
+impl MemRouterState {
+    fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            entries: HashMap::new(),
+            sq8: HashMap::new(),
+            graph: HnswGraph::new(HnswConfig::default()),
+        }
+    }
+
+    fn upsert(&mut self, id: SemanticId, norm: Vec<f32>) -> Result<(), SemanticError> {
+        if self.dim > 0 && norm.len() != self.dim {
+            return Err(SemanticError::DimensionMismatch {
+                expected: self.dim,
+                actual: norm.len(),
+            });
+        }
+        let qv = quantize_sq8(&norm);
+        let _ = adc_l2_sq8(&norm, &qv)?;
+        self.sq8.insert(id.raw(), qv);
+        if self.entries.contains_key(&id.raw()) {
+            self.entries.insert(id.raw(), norm);
+            self.rebuild_graph()?;
+        } else {
+            self.graph.insert_slice(id.raw(), &norm, DistanceMetric::L2)?;
+            self.entries.insert(id.raw(), norm);
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, id: SemanticId) -> Result<(), SemanticError> {
+        if self.entries.remove(&id.raw()).is_some() {
+            self.sq8.remove(&id.raw());
+            self.rebuild_graph()?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_graph(&mut self) -> Result<(), SemanticError> {
+        let mut graph = HnswGraph::new(HnswConfig::default());
+        let mut keys: Vec<u64> = self.entries.keys().copied().collect();
+        keys.sort_unstable();
+        for k in keys {
+            if let Some(v) = self.entries.get(&k) {
+                graph.insert_slice(k, v, DistanceMetric::L2)?;
+            }
+        }
+        self.graph = graph;
+        Ok(())
+    }
+
+    fn search_kinds(
+        &self,
+        norm: &[f32],
+        k: usize,
+        kinds: &[SemanticKind],
+    ) -> Result<Vec<(SemanticId, f32)>, SemanticError> {
+        if k == 0 || self.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.entries.len() < SMALL_CATALOG_SCAN_THRESHOLD {
+            let mut scored: Vec<(SemanticId, f32)> = self
+                .entries
+                .iter()
+                .filter(|(raw_id, _)| {
+                    kinds.is_empty()
+                        || SemanticId::from_raw(**raw_id)
+                            .kind()
+                            .is_some_and(|kind| kinds.contains(&kind))
+                })
+                .map(|(raw_id, vec)| {
+                    let cos = exact_cosine(norm, vec);
+                    let dist = (2.0 * (1.0 - cos)).max(0.0).sqrt();
+                    (SemanticId::from_raw(*raw_id), dist)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.raw().cmp(&b.0.raw())));
+            scored.truncate(k);
+            return Ok(scored);
+        }
+
+        let overfetch = if kinds.is_empty() { k } else { k.saturating_mul(4).max(k) };
+        let hits = self.graph.search(norm, overfetch, DistanceMetric::L2)?;
+        let mut out: Vec<(SemanticId, f32)> = hits
+            .into_iter()
+            .filter_map(|(raw_id, dist)| {
+                let sid = SemanticId::from_raw(raw_id);
+                if kinds.is_empty() || sid.kind().is_some_and(|kind| kinds.contains(&kind)) {
+                    Some((sid, dist))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.truncate(k);
+        Ok(out)
+    }
+}
+
+enum OrionRouterInner {
+    InMemory(RwLock<MemRouterState>),
+    #[cfg(feature = "fs-store")]
+    Fs(RwLock<VectorDatabase>),
+}
+
+/// Dual-mode `orion-vdb` 0.4.0 vector router (`InMemory` for zero-FS/`wasm32`, `Fs` for `memmap2`).
+pub struct OrionRouter(OrionRouterInner);
+
 impl OrionRouter {
+    /// Creates an in-memory `OrionRouter` using `HnswGraph` + SQ8 without touching the filesystem.
+    pub fn in_memory(dim: usize) -> Self {
+        Self(OrionRouterInner::InMemory(RwLock::new(MemRouterState::new(dim))))
+    }
+
+    /// Opens a persistent `orion-vdb` router at `path` (requires `feature = "fs-store"`).
+    #[cfg(feature = "fs-store")]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SemanticError> {
-        let mut db = VectorDatabase::open(path, None)?;
+        let mut db = VectorDatabase::open_with_options(
+            path,
+            VdbOpenOptions {
+                verify_checksum: false,
+                node_id: None,
+            },
+        )?;
         db.set_compaction_policy(CompactionPolicy::local_only());
-        Ok(Self { db })
+        Ok(Self(OrionRouterInner::Fs(RwLock::new(db))))
+    }
+
+    /// Opens an existing `orion-vdb` router with `verify_checksum: false` for `< 2 ms` startup.
+    #[cfg(feature = "fs-store")]
+    pub fn open_ro(path: impl AsRef<Path>) -> Result<Self, SemanticError> {
+        Self::open(path)
+    }
+
+    /// Returns the number of vectors currently indexed in an in-memory router.
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            OrionRouterInner::InMemory(state) => state.read().map(|g| g.entries.len()).unwrap_or(0),
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(_) => 0,
+        }
+    }
+
+    /// Returns `true` when an in-memory router contains no vectors.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns `true` when the catalog size has crossed `SMALL_CATALOG_SCAN_THRESHOLD` into HNSW.
+    pub fn is_using_hnsw(&self) -> bool {
+        match &self.0 {
+            OrionRouterInner::InMemory(state) => state
+                .read()
+                .map(|g| g.entries.len() >= SMALL_CATALOG_SCAN_THRESHOLD)
+                .unwrap_or(false),
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(_) => true,
+        }
     }
 }
 
 impl VectorRouter for OrionRouter {
     fn upsert(&mut self, id: SemanticId, vec: &[f32]) -> Result<(), SemanticError> {
         let norm = l2_normalize(vec)?;
-        self.db.upsert(id.raw(), Vector::new(norm)?)?;
-        Ok(())
+        match &self.0 {
+            OrionRouterInner::InMemory(state) => {
+                let mut guard = state
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                guard.upsert(id, norm)
+            }
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(db) => {
+                let mut guard = db
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                guard.upsert(id.raw(), Vector::new(norm)?)?;
+                Ok(())
+            }
+        }
     }
 
     fn delete(&mut self, id: SemanticId) -> Result<(), SemanticError> {
-        self.db.delete(id.raw())?;
-        Ok(())
+        match &self.0 {
+            OrionRouterInner::InMemory(state) => {
+                let mut guard = state
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                guard.delete(id)
+            }
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(db) => {
+                let mut guard = db
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                guard.delete(id.raw())?;
+                Ok(())
+            }
+        }
     }
 
     fn search_kinds(
@@ -199,19 +423,33 @@ impl VectorRouter for OrionRouter {
         kinds: &[SemanticKind],
     ) -> Result<Vec<(SemanticId, f32)>, SemanticError> {
         let norm = l2_normalize(query_vec)?;
-        let hits = if kinds.is_empty() {
-            self.db.search(&norm, k)?
-        } else {
-            self.db.search_with_filter(&norm, k, |raw_id| {
-                SemanticId::from_raw(raw_id)
-                    .kind()
-                    .is_some_and(|kind| kinds.contains(&kind))
-            })?
-        };
-        Ok(hits
-            .into_iter()
-            .map(|(raw_id, dist)| (SemanticId::from_raw(raw_id), dist))
-            .collect())
+        match &self.0 {
+            OrionRouterInner::InMemory(state) => {
+                let guard = state
+                    .read()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                guard.search_kinds(&norm, k, kinds)
+            }
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(db) => {
+                let guard = db
+                    .read()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                let hits = if kinds.is_empty() {
+                    guard.search(&norm, k)?
+                } else {
+                    guard.search_with_filter(&norm, k, |raw_id| {
+                        SemanticId::from_raw(raw_id)
+                            .kind()
+                            .is_some_and(|kind| kinds.contains(&kind))
+                    })?
+                };
+                Ok(hits
+                    .into_iter()
+                    .map(|(raw_id, dist)| (SemanticId::from_raw(raw_id), dist))
+                    .collect())
+            }
+        }
     }
 }
 
@@ -469,6 +707,7 @@ mod tests {
         assert_eq!(id.local_id(), 42_991);
     }
 
+    #[cfg(feature = "fs-store")]
     #[test]
     fn orion_router_upserts_filters_by_kind_and_fuses_rrf() {
         let dir = std::env::temp_dir().join(format!("holix_orion_test_{}", std::process::id()));

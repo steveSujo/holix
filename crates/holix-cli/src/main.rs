@@ -500,12 +500,13 @@ fn main() {
                 let default_model = model_cfg::read_user_default_model()
                     .unwrap_or_else(|| "feature_hash:64".to_string());
                 println!("default: {default_model}");
-                println!("aliases: base=minishlab/potion-base-4M, code=minishlab/potion-code-16M-v2, retrieval=minishlab/potion-retrieval-32M, fast=minishlab/potion-base-2M, hash=feature_hash:64");
+                println!("aliases: base=blink-8m-256, code=potion-code-16m-256, retrieval=potion-retrieval-32m-256, fast=potion-base-2m-256, hash=feature_hash:64");
                 if let Some(dir) = model_cfg::models_cache_dir() {
                     if let Ok(entries) = std::fs::read_dir(&dir) {
                         for entry in entries.flatten() {
-                            if entry.path().is_dir() {
-                                let status = if model_cfg::is_model_complete(&entry.path()) {
+                            let path = entry.path();
+                            if path.is_file() && path.extension().is_some_and(|e| e == "m2v") {
+                                let status = if model_cfg::is_model_complete(&path) {
                                     "ready"
                                 } else {
                                     "incomplete"

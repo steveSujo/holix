@@ -22,7 +22,7 @@ m2v = ["semantic", "dep:m2v"]
 m2v-par = ["m2v"]
 orion-mem = ["dep:orion-vdb"]
 semantic = ["orion-mem"]
-fs-store = ["sqlite", "orion-mem"]
+fs-store = ["sqlite", "orion-mem", "orion-vdb/storage"]
 ast-core = ["dep:tree-sitter", "dep:tree-sitter-language"]
 lang-c = ["ast-core", "dep:arborium-c"]
 lang-rust = ["ast-core", "dep:arborium-rust"]
@@ -32,11 +32,11 @@ ast-bundle = ["lang-c", "lang-rust", "lang-python", "lang-typescript"]
 tree-sitter-ast = ["ast-bundle"]
 
 [dependencies]
-holix-core-verified = { version = "1.5.0", path = "../holix-core-verified" }
+holix-core-verified = { version = "2.0.0", path = "../holix-core-verified" }
 lopdf = { version = "0.47.0", default-features = false, optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 calamine = { version = "0.38", optional = true }
-orion-vdb = { version = "0.3.0", optional = true }
+orion-vdb = { version = "0.4.0", default-features = false, optional = true }
 m2v = { version = "0.10.1", default-features = false, optional = true }
 tree-sitter = { version = "0.27", optional = true }
 tree-sitter-language = { version = "0.1", optional = true }

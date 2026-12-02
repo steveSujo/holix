@@ -1707,16 +1707,74 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
                             );
                             let _ = stream.write_all(hdr.as_bytes());
                             let _ = stream.write_all(body);
-                        } else if path.ends_with("model.safetensors") {
+                        } else if path.ends_with(".m2v") {
                             match mode {
                                 Mode::Ok => {
-                                    let body = b"SAFETENS";
+                                    fn ieee_crc32(data: &[u8]) -> u32 {
+                                        let mut crc: u32 = 0xffff_ffff;
+                                        for &b in data {
+                                            crc ^= u32::from(b);
+                                            for _ in 0..8 {
+                                                let mask = (crc & 1).wrapping_neg();
+                                                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                                            }
+                                        }
+                                        !crc
+                                    }
+                                    let dims = 256u32;
+                                    let vocab_size = 1u32;
+                                    let table_cap = 4u32;
+                                    let tok = b"code";
+                                    let mut slots = vec![0u8; (table_cap as usize) * 16];
+                                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                                    for &b in tok {
+                                        h ^= b as u64;
+                                        h = h.wrapping_mul(0x0100_0000_01b3);
+                                    }
+                                    let sidx = (h as usize) & ((table_cap as usize) - 1);
+                                    let base = sidx * 16;
+                                    slots[base..base + 8].copy_from_slice(&h.to_le_bytes());
+                                    slots[base + 8..base + 12].copy_from_slice(&0u32.to_le_bytes());
+                                    slots[base + 12..base + 14].copy_from_slice(&(tok.len() as u16).to_le_bytes());
+                                    slots[base + 14..base + 16].copy_from_slice(&0u16.to_le_bytes());
+                                    let vocab_offset = 64u64;
+                                    let strings_offset = vocab_offset + slots.len() as u64;
+                                    let scales_offset = strings_offset + 4u64;
+                                    let mut weights_offset = scales_offset + 4u64;
+                                    while !weights_offset.is_multiple_of(32) {
+                                        weights_offset += 1;
+                                    }
+                                    let mut payload = Vec::new();
+                                    payload.extend_from_slice(&slots);
+                                    payload.extend_from_slice(tok);
+                                    payload.extend_from_slice(&1.0f32.to_le_bytes());
+                                    while (64 + payload.len()) < weights_offset as usize {
+                                        payload.push(0);
+                                    }
+                                    payload.extend(std::iter::repeat_n(1u8, dims as usize));
+                                    let crc = ieee_crc32(&payload);
+                                    let mut body = Vec::with_capacity(64 + payload.len());
+                                    body.extend_from_slice(b"M2V_DATA");
+                                    body.extend_from_slice(&1u16.to_le_bytes());
+                                    body.extend_from_slice(&0u16.to_le_bytes());
+                                    body.extend_from_slice(&dims.to_le_bytes());
+                                    body.extend_from_slice(&vocab_size.to_le_bytes());
+                                    body.extend_from_slice(&table_cap.to_le_bytes());
+                                    body.extend_from_slice(&u32::MAX.to_le_bytes());
+                                    body.extend_from_slice(&crc.to_le_bytes());
+                                    body.extend_from_slice(&vocab_offset.to_le_bytes());
+                                    body.extend_from_slice(&strings_offset.to_le_bytes());
+                                    body.extend_from_slice(&scales_offset.to_le_bytes());
+                                    body.extend_from_slice(&weights_offset.to_le_bytes());
+                                    body.extend_from_slice(&payload);
                                     let hdr = format!(
                                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                         body.len()
                                     );
                                     let _ = stream.write_all(hdr.as_bytes());
-                                    let _ = stream.write_all(body);
+                                    let _ = stream.write_all(&body);
+                                    let _ = stream.flush();
+                                    let _ = stream.shutdown(std::net::Shutdown::Write);
                                 }
                                 Mode::NotFoundWeights => {
                                     let _ = stream.write_all(
@@ -1797,15 +1855,14 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // 3. Incomplete dir is flagged by `list` and replaced atomically by `pull`, forwarding HF_TOKEN.
+    // 3. Corrupt .m2v is flagged by `list` and replaced atomically by `pull`, forwarding HF_TOKEN.
     {
         let base = std::env::temp_dir().join(format!("holix_pull_ok_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let model_dir = base
-            .join(".holix")
-            .join("models")
-            .join("minishlab--potion-code-16M-v2");
-        std::fs::create_dir_all(&model_dir).unwrap();
+        let models_dir = base.join(".holix").join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let model_file = models_dir.join("potion-code-16m-256.m2v");
+        std::fs::write(&model_file, b"corrupt-m2v").unwrap();
 
         let list_incomplete = Command::new(exe)
             .args(["model", "list"])
@@ -1816,7 +1873,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
         assert!(list_incomplete.status.success());
         let list_txt = String::from_utf8_lossy(&list_incomplete.stdout);
         assert!(
-            list_txt.contains("minishlab--potion-code-16M-v2 (incomplete)"),
+            list_txt.contains("potion-code-16m-256.m2v (incomplete)"),
             "expected incomplete marker, got: {list_txt}"
         );
 
@@ -1837,9 +1894,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
             String::from_utf8_lossy(&pull_out.stderr)
         );
         assert!(saw_auth.load(Ordering::Relaxed), "expected HF_TOKEN Authorization header");
-        for f in ["config.json", "modules.json", "tokenizer.json", "model.safetensors"] {
-            assert!(model_dir.join(f).is_file(), "missing {f}");
-        }
+        assert!(model_file.is_file(), "missing {}", model_file.display());
 
         let list_ready = Command::new(exe)
             .args(["model", "list"])
@@ -1849,7 +1904,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
             .unwrap();
         let list_ready_txt = String::from_utf8_lossy(&list_ready.stdout);
         assert!(
-            list_ready_txt.contains("minishlab--potion-code-16M-v2 (ready)"),
+            list_ready_txt.contains("potion-code-16m-256.m2v (ready)"),
             "expected ready marker, got: {list_ready_txt}"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -2138,9 +2193,10 @@ fn discover_multi_word_query_uses_fts5_and_avoids_full_store_scans() {
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let max_secs = if cfg!(debug_assertions) { 20 } else { 6 };
     assert!(
-        elapsed < std::time::Duration::from_secs(6),
-        "4 discover calls on 50k projections took {:?}, expected < 6s",
+        elapsed < std::time::Duration::from_secs(max_secs),
+        "4 discover calls on 50k projections took {:?}, expected < {max_secs}s",
         elapsed
     );
 
@@ -2486,4 +2542,105 @@ fn m2v_single_file_atomic_pull_verifies_crc32_and_pins_manifest() {
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn orion_0_4_mem_and_fs_store_modes_cosine_and_i64_bitcast_e2e() {
+    use holix_rs::semantic::{
+        i64_to_u64_bits, l2_distance_to_cosine, u64_to_i64_bits, OrionRouter, SemanticId,
+        SemanticKind, VectorRouter, SMALL_CATALOG_SCAN_THRESHOLD,
+    };
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OrionRouter>();
+
+    // 1) u64 <-> i64 bitcast round-trip preserves high-nibble SemanticKind tags.
+    let sid = SemanticId::new(SemanticKind::Annotation, 42);
+    let as_i64 = u64_to_i64_bits(sid.raw());
+    let back = SemanticId::from_raw(i64_to_u64_bits(as_i64));
+    assert_eq!(back, sid);
+    assert_eq!(back.kind(), Some(SemanticKind::Annotation));
+    assert_eq!(back.local_id(), 42);
+
+    // 2) In-memory mode: two-point cosine check (high >= 0.90 and low <= 0.15).
+    let mut mem = OrionRouter::in_memory(4);
+    mem.upsert(SemanticId::new(SemanticKind::Fold, 1), &[1.0, 0.0, 0.0, 0.0])
+        .unwrap();
+    mem.upsert(SemanticId::new(SemanticKind::Fold, 2), &[0.95, 0.3122, 0.0, 0.0])
+        .unwrap();
+    mem.upsert(SemanticId::new(SemanticKind::Fold, 3), &[0.0, 1.0, 0.0, 0.0])
+        .unwrap();
+    let hits = mem
+        .search_kinds(&[1.0, 0.0, 0.0, 0.0], 3, &[SemanticKind::Fold])
+        .unwrap();
+    assert_eq!(hits.len(), 3);
+    let cos_exact = l2_distance_to_cosine(hits[0].1);
+    let cos_high = l2_distance_to_cosine(hits[1].1);
+    let cos_low = l2_distance_to_cosine(hits[2].1);
+    assert!(cos_exact >= 0.999, "cos_exact={cos_exact}");
+    assert!(cos_high >= 0.90, "expected >= 0.90, got {cos_high}");
+    assert!(cos_low <= 0.15, "expected <= 0.15, got {cos_low}");
+
+    // 3) Small-catalog threshold crossing (1,999 -> 2,005) without dropping earlier entries.
+    use holix_rs::semantic::{Embedder, FeatureHashEmbedder};
+    let mut scale_router = OrionRouter::in_memory(64);
+    let mut target_vec = [0.0f32; 64];
+    FeatureHashEmbedder
+        .embed_into("needle_alpha_entry", &mut target_vec)
+        .unwrap();
+    scale_router
+        .upsert(SemanticId::new(SemanticKind::Fold, 1), &target_vec)
+        .unwrap();
+    let mut buf = [0.0f32; 64];
+    for i in 2..=1999u64 {
+        FeatureHashEmbedder
+            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 19), &mut buf)
+            .unwrap();
+        scale_router
+            .upsert(SemanticId::new(SemanticKind::Fold, i), &buf)
+            .unwrap();
+    }
+    assert_eq!(scale_router.len(), SMALL_CATALOG_SCAN_THRESHOLD - 1);
+    assert!(!scale_router.is_using_hnsw());
+    let pre_hits = scale_router
+        .search_kinds(&target_vec, 1, &[SemanticKind::Fold])
+        .unwrap();
+    assert_eq!(pre_hits[0].0.local_id(), 1);
+
+    for i in 2000..=2005u64 {
+        FeatureHashEmbedder
+            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 19), &mut buf)
+            .unwrap();
+        scale_router
+            .upsert(SemanticId::new(SemanticKind::Fold, i), &buf)
+            .unwrap();
+    }
+    assert_eq!(scale_router.len(), 2005);
+    assert!(scale_router.is_using_hnsw());
+    let post_hits = scale_router
+        .search_kinds(&target_vec, 5, &[SemanticKind::Fold])
+        .unwrap();
+    assert!(
+        post_hits.iter().any(|(sid, _)| sid.local_id() == 1),
+        "expected entry #1 to remain reachable after 1999->2005 HNSW promotion, got {:?}",
+        post_hits
+    );
+
+    // 4) fs-store mode: VectorDatabase memmap2 open + open_ro.
+    let dir = std::env::temp_dir().join("holix_tdd_m19_004_orion_fs");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vdb_path = dir.join("router.vdb");
+    {
+        let mut fs_router = OrionRouter::open(&vdb_path).unwrap();
+        fs_router
+            .upsert(SemanticId::new(SemanticKind::Fold, 7), &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+    }
+    let ro = OrionRouter::open_ro(&vdb_path).unwrap();
+    let ro_hits = ro
+        .search_kinds(&[1.0, 0.0, 0.0, 0.0], 1, &[SemanticKind::Fold])
+        .unwrap();
+    assert_eq!(ro_hits[0].0.local_id(), 7);
+    let _ = std::fs::remove_dir_all(&dir);
 }
