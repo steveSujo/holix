@@ -1681,9 +1681,9 @@ pub fn save_snapshot(path: &Path, snap: &IndexSnapshot) -> Result<(), PersistErr
             out.push_str(&format!("R|{}\n", root.replace('\n', " ")));
         }
         for (asset, hash) in snap.assets.values() {
-            let loc = asset.locator.as_deref().unwrap_or("").replace('|', " ").replace('\n', " ");
+            let loc = asset.locator.as_deref().unwrap_or("").replace(['|', '\n'], " ");
             let imm = u8::from(asset.immutable);
-            let tags = encode_tags_json(&asset.tags).replace('|', " ").replace('\n', " ");
+            let tags = encode_tags_json(&asset.tags).replace(['|', '\n'], " ");
             out.push_str(&format!(
                 "A|{}|{}|{}|{}|{:016x}|{}|{}|{}|{}\n",
                 asset.asset_id,

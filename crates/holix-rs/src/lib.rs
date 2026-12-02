@@ -17,9 +17,11 @@ use holix_core_verified::checked_span_end;
 #[cfg(feature = "fs-store")]
 pub use hydrate::{hydrate_projection, FsBlobSource};
 pub use hydrate::{
-    hydrate_projection_with_source, BlobSource, HydrateError, DEFAULT_MAX_HYDRATE_BYTES,
+    hash_bytes_64, hydrate_projection_utf8_with_source, hydrate_projection_with_source, BlobSource,
+    HydrateError, MemoryBlobSource, DEFAULT_MAX_HYDRATE_BYTES,
 };
 pub use ingest::ingest_bytes;
+pub use store::{DefaultTextSlicer, DeltaStats, SliceSpec, Slicer};
 #[cfg(feature = "sqlite")]
 pub use persist::{search_fts, FtsHit};
 use holix_core_verified::retrieval::RetrievalQueryCore;

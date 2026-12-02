@@ -100,8 +100,24 @@ pub fn l2_normalize(vec: &[f32]) -> Result<Vec<f32>, SemanticError> {
     Ok(vec.iter().map(|x| x / norm).collect())
 }
 
+/// L2-normalizes a slice in place (`||v|| = 1.0`) without allocating.
+pub fn l2_normalize_in_place(vec: &mut [f32]) -> Result<(), SemanticError> {
+    if vec.is_empty() {
+        return Err(SemanticError::EmptyVector);
+    }
+    let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
+    let norm = norm_sq.sqrt();
+    if norm == 0.0 || norm.is_nan() || norm.is_infinite() {
+        return Ok(());
+    }
+    for x in vec.iter_mut() {
+        *x /= norm;
+    }
+    Ok(())
+}
+
 /// Model-agnostic embedding provider; outputs are L2-normalized by callers or implementations.
-pub trait Embedder {
+pub trait Embedder: Send + Sync {
     fn id(&self) -> &str {
         "custom"
     }
@@ -112,7 +128,31 @@ pub trait Embedder {
         0.82
     }
 
-    fn embed(&self, text: &str) -> Result<Vec<f32>, SemanticError>;
+    /// Writes the L2-normalized embedding for `text` directly into `out[..self.dim()]`.
+    fn embed_into(&self, text: &str, out: &mut [f32]) -> Result<(), SemanticError>;
+
+    /// Writes `texts.len()` embeddings contiguously into `out` (`texts.len() * self.dim()`).
+    fn embed_batch_into(&self, texts: &[&str], out: &mut [f32]) -> Result<(), SemanticError> {
+        let d = self.dim();
+        let expected = texts.len().saturating_mul(d);
+        if out.len() < expected {
+            return Err(SemanticError::DimensionMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        for (i, t) in texts.iter().enumerate() {
+            self.embed_into(t, &mut out[i * d..(i + 1) * d])?;
+        }
+        Ok(())
+    }
+
+    /// Convenience allocating helper built on `embed_into`.
+    fn embed(&self, text: &str) -> Result<Vec<f32>, SemanticError> {
+        let mut out = vec![0.0f32; self.dim()];
+        self.embed_into(text, &mut out)?;
+        Ok(out)
+    }
 }
 
 /// Pluggable vector router storing bit-packed `SemanticId` entries.
@@ -192,8 +232,15 @@ impl Embedder for FeatureHashEmbedder {
         0.75
     }
 
-    fn embed(&self, text: &str) -> Result<Vec<f32>, SemanticError> {
-        let mut vec = vec![0.0f32; 64];
+    fn embed_into(&self, text: &str, out: &mut [f32]) -> Result<(), SemanticError> {
+        if out.len() < 64 {
+            return Err(SemanticError::DimensionMismatch {
+                expected: 64,
+                actual: out.len(),
+            });
+        }
+        let slot = &mut out[..64];
+        slot.fill(0.0);
         for tok in text
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
             .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase())
@@ -206,9 +253,9 @@ impl Embedder for FeatureHashEmbedder {
             }
             let bucket = (h as usize) % 64;
             let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
-            vec[bucket] += sign;
+            slot[bucket] += sign;
         }
-        l2_normalize(&vec)
+        l2_normalize_in_place(slot)
     }
 }
 
@@ -255,9 +302,17 @@ impl Embedder for Model2VecEmbedder {
         self.dim_val
     }
 
-    fn embed(&self, text: &str) -> Result<Vec<f32>, SemanticError> {
+    fn embed_into(&self, text: &str, out: &mut [f32]) -> Result<(), SemanticError> {
+        if out.len() < self.dim_val {
+            return Err(SemanticError::DimensionMismatch {
+                expected: self.dim_val,
+                actual: out.len(),
+            });
+        }
         let raw = self.model.encode_single(text);
-        l2_normalize(&raw)
+        let norm = l2_normalize(&raw)?;
+        out[..self.dim_val].copy_from_slice(&norm[..self.dim_val]);
+        Ok(())
     }
 }
 
