@@ -1855,3 +1855,68 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[test]
+fn large_directory_ingest_scales_linearly_without_per_file_restore() {
+    let base = std::env::temp_dir().join(format!("holix_m18_ingest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let src_dir = base.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    for i in 0..1700 {
+        std::fs::write(
+            src_dir.join(format!("mod_{i:04}.rs")),
+            format!("pub fn func_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let ingest_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_ingest",
+            "arguments": {
+                "path": src_dir.to_string_lossy(),
+                "no_semantic": true
+            }
+        }
+    });
+
+    let t0 = std::time::Instant::now();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{ingest_req}").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let line = stdout.lines().next().unwrap();
+    let resp: Value = serde_json::from_str(line).unwrap();
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["ingested"], 1700);
+    assert_eq!(payload["assets"], 1700);
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "1700-file ingest took {:?}, expected < 5s",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

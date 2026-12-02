@@ -78,8 +78,14 @@ pub fn ingest_markdown_or_code(
                 .find(|a| a.join(".holix").join("queries").is_dir())
                 .map(std::path::Path::to_path_buf)
                 .or_else(|| std::env::current_dir().ok());
-            let mut cache = crate::ast_queries::AstParserCache::new();
-            let res = cache.extract_captures(repo_root.as_deref(), ast_lang, text);
+            thread_local! {
+                static AST_CACHE: std::cell::RefCell<crate::ast_queries::AstParserCache> =
+                    std::cell::RefCell::new(crate::ast_queries::AstParserCache::new());
+            }
+            let res = AST_CACHE.with(|cell| {
+                cell.borrow_mut()
+                    .extract_captures(repo_root.as_deref(), ast_lang, text)
+            });
             for diag in res.diagnostics {
                 eprintln!("{diag}");
             }
@@ -867,34 +873,72 @@ pub fn ingest_bytes(
         .iter()
         .find(|(_, (asset, _))| asset.uri == logical_uri)
         .map(|(&aid, _)| aid);
-    let asset_id = match existing_id {
-        Some(aid) => {
-            snap.drop_asset(aid);
-            aid
-        }
-        None => snap
-            .assets
-            .keys()
-            .max()
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1),
-    };
+    if let Some(aid) = existing_id {
+        snap.drop_asset(aid);
+    }
 
-    let mut next_proj_id = snap
-        .projections
+    let mut next_asset_id = snap
+        .assets
         .keys()
-        .max()
+        .next_back()
         .copied()
         .unwrap_or(0)
         .saturating_add(1);
+    let mut next_proj_id = snap
+        .projections
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    ingest_bytes_with_ids(
+        snap,
+        logical_uri,
+        locator,
+        ext_or_mime,
+        bytes,
+        immutable,
+        tags,
+        existing_id,
+        &mut next_asset_id,
+        &mut next_proj_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_bytes_with_ids(
+    snap: &mut crate::persist::IndexSnapshot,
+    logical_uri: String,
+    locator: Option<String>,
+    ext_or_mime: &str,
+    bytes: &[u8],
+    immutable: bool,
+    tags: std::collections::BTreeMap<String, String>,
+    forced_asset_id: Option<u64>,
+    next_asset_id: &mut u64,
+    next_proj_id: &mut u32,
+) -> Result<u64, IngestError> {
+    if bytes.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+
+    let asset_id = match forced_asset_id {
+        Some(aid) => aid,
+        None => {
+            let aid = *next_asset_id;
+            *next_asset_id = aid.saturating_add(1);
+            aid
+        }
+    };
 
     let ext = ext_or_mime.trim().trim_start_matches('.').to_ascii_lowercase();
     let is_pdf = ext == "pdf" || ext == "application/pdf";
     let mut tmp_store = IndexStore::new();
 
     if is_pdf {
-        let proj_id = next_proj_id;
+        let proj_id = *next_proj_id;
+        *next_proj_id = proj_id.saturating_add(1);
         let kind = if holix_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
             TokenKind::Semantic
         } else {
@@ -941,18 +985,18 @@ pub fn ingest_bytes(
             bytes,
             immutable,
             tags,
-            &mut next_proj_id,
+            next_proj_id,
         );
     }
 
     let text_opt = std::str::from_utf8(bytes).ok();
     let proj_ids = if let Some(text) = text_opt {
         if ext == "yml" || ext == "yaml" || ext == "application/yaml" || ext == "text/yaml" {
-            ingest_yaml(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+            ingest_yaml(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?
         } else if cfg!(feature = "csv-xlsx") && (ext == "csv" || ext == "text/csv") {
             #[cfg(feature = "csv-xlsx")]
             {
-                ingest_csv(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+                ingest_csv(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?
             }
             #[cfg(not(feature = "csv-xlsx"))]
             {
@@ -962,7 +1006,7 @@ pub fn ingest_bytes(
             #[cfg(feature = "lean")]
             {
                 let (pids, _, _) =
-                    ingest_lean(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?;
+                    ingest_lean(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?;
                 pids
             }
             #[cfg(not(feature = "lean"))]
@@ -972,7 +1016,7 @@ pub fn ingest_bytes(
         } else if cfg!(feature = "email") && (ext == "eml" || ext == "message/rfc822") {
             #[cfg(feature = "email")]
             {
-                ingest_eml(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+                ingest_eml(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?
             }
             #[cfg(not(feature = "email"))]
             {
@@ -991,7 +1035,7 @@ pub fn ingest_bytes(
                 logical_uri,
                 1,
                 text,
-                &mut next_proj_id,
+                next_proj_id,
             )?
         } else {
             #[cfg(feature = "tree-sitter-ast")]
@@ -1010,7 +1054,7 @@ pub fn ingest_bytes(
                         1,
                         lang,
                         text,
-                        &mut next_proj_id,
+                        next_proj_id,
                     )?
                 } else {
                     ingest_markdown_or_code(
@@ -1020,7 +1064,7 @@ pub fn ingest_bytes(
                         Modality::Text,
                         1,
                         text,
-                        &mut next_proj_id,
+                        next_proj_id,
                     )?
                 }
             }
@@ -1033,12 +1077,13 @@ pub fn ingest_bytes(
                     Modality::Text,
                     1,
                     text,
-                    &mut next_proj_id,
+                    next_proj_id,
                 )?
             }
         }
     } else {
-        let proj_id = next_proj_id;
+        let proj_id = *next_proj_id;
+        *next_proj_id = proj_id.saturating_add(1);
         tmp_store.register_asset(AssetRecord {
             asset_id,
             modality: Modality::Binary,

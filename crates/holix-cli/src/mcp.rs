@@ -128,10 +128,54 @@ pub(crate) fn ingest_single_file_into_snapshot(
     bytes: &[u8],
     mtime_ms: u64,
 ) -> Result<(), String> {
+    let mut next_asset_id = snap
+        .assets
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut next_proj_id = snap
+        .projections
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    ingest_single_file_with_ids(
+        snap,
+        file_path,
+        uri,
+        forced_asset_id,
+        &mut next_asset_id,
+        &mut next_proj_id,
+        bytes,
+        mtime_ms,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_single_file_with_ids(
+    snap: &mut IndexSnapshot,
+    file_path: &Path,
+    uri: String,
+    forced_asset_id: Option<u64>,
+    next_asset_id: &mut u64,
+    next_proj_id: &mut u32,
+    bytes: &[u8],
+    mtime_ms: u64,
+) -> Result<u64, String> {
     let hash = content_hash_64(bytes);
-    let (mut store, _, _, mut next_proj_id) = snap.restore().map_err(|e| format!("{e:?}"))?;
-    let next_asset_id = snap.assets.keys().copied().max().unwrap_or(0).saturating_add(1);
-    let asset_id = forced_asset_id.unwrap_or(next_asset_id);
+    let mut store = holix_rs::store::IndexStore::new();
+    let asset_id = match forced_asset_id {
+        Some(aid) => aid,
+        None => {
+            let aid = *next_asset_id;
+            *next_asset_id = aid.saturating_add(1);
+            aid
+        }
+    };
 
     let is_pdf = file_path
         .extension()
@@ -144,7 +188,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             uri.clone(),
             2,
             bytes,
-            &mut next_proj_id,
+            next_proj_id,
         ) {
             Ok(ids) => ids,
             Err(_) => {
@@ -161,7 +205,8 @@ pub(crate) fn ingest_single_file_into_snapshot(
                         tags: std::collections::BTreeMap::new(),
                     })
                     .map_err(|e| format!("{e:?}"))?;
-                let proj_id = next_proj_id;
+                let proj_id = *next_proj_id;
+                *next_proj_id = proj_id.saturating_add(1);
                 store
                     .insert_projection(FoldedProjection {
                         id: proj_id,
@@ -190,7 +235,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
         .map(|e| e.to_ascii_lowercase())
         .filter(|e| matches!(e.as_str(), "csv" | "xlsx" | "eml" | "lean"))
     {
-        holix_rs::ingest_bytes(
+        let aid = holix_rs::ingest::ingest_bytes_with_ids(
             snap,
             uri,
             None,
@@ -198,9 +243,15 @@ pub(crate) fn ingest_single_file_into_snapshot(
             bytes,
             false,
             std::collections::BTreeMap::new(),
+            Some(asset_id),
+            next_asset_id,
+            next_proj_id,
         )
         .map_err(|e| format!("{e:?}"))?;
-        return Ok(());
+        if let Some((asset, _)) = snap.assets.get_mut(&aid) {
+            asset.mtime_ms = mtime_ms;
+        }
+        return Ok(aid);
     } else if file_path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
@@ -212,7 +263,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             uri.clone(),
             1,
             &text,
-            &mut next_proj_id,
+            next_proj_id,
         )
         .map_err(|e| format!("{e:?}"))?
     } else {
@@ -224,7 +275,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             Modality::Text,
             1,
             &text,
-            &mut next_proj_id,
+            next_proj_id,
         )
         .map_err(|e| format!("{e:?}"))?
     };
@@ -238,7 +289,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             snap.projections.insert(pid, proj.clone());
         }
     }
-    Ok(())
+    Ok(asset_id)
 }
 
 /// Ingests a file or directory into `snap`, skipping excluded globs and unchanged files.
@@ -271,6 +322,25 @@ pub fn ingest_paths_into_snapshot(
 ) -> Result<(usize, usize), String> {
     let mut ingested = 0usize;
     let mut skipped = 0usize;
+    let mut uri_to_id: std::collections::HashMap<String, u64> = snap
+        .assets
+        .values()
+        .map(|(a, _)| (a.uri.clone(), a.asset_id))
+        .collect();
+    let mut next_asset_id = snap
+        .assets
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut next_proj_id = snap
+        .projections
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
 
     for file_path in paths {
         if holix_rs::ingest::should_exclude_path(file_path, opts) {
@@ -283,11 +353,7 @@ pub fn ingest_paths_into_snapshot(
             continue;
         }
         let mtime_ms = crate::sync::file_mtime_ms(file_path);
-        let existing_id = snap
-            .assets
-            .values()
-            .find(|(a, _)| a.uri == uri)
-            .map(|(a, _)| a.asset_id);
+        let existing_id = uri_to_id.get(&uri).copied();
 
         if let Some(aid) = existing_id {
             if let Some((asset, _)) = snap.assets.get(&aid) {
@@ -311,7 +377,19 @@ pub fn ingest_paths_into_snapshot(
             snap.drop_asset(aid);
         }
 
-        ingest_single_file_into_snapshot(snap, file_path, uri, existing_id, &bytes, mtime_ms)?;
+        let assigned_id = ingest_single_file_with_ids(
+            snap,
+            file_path,
+            uri.clone(),
+            existing_id,
+            &mut next_asset_id,
+            &mut next_proj_id,
+            &bytes,
+            mtime_ms,
+        )?;
+        if existing_id.is_none() {
+            uri_to_id.insert(uri, assigned_id);
+        }
         ingested += 1;
     }
 
