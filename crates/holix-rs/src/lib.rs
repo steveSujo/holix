@@ -10,12 +10,14 @@ pub mod slicers;
 #[cfg(feature = "semantic")]
 pub mod semantic;
 pub mod store;
+#[cfg(feature = "fs-store")]
 pub mod store_manager;
 
 use holix_core_verified::checked_span_end;
+#[cfg(feature = "fs-store")]
+pub use hydrate::{hydrate_projection, FsBlobSource};
 pub use hydrate::{
-    hydrate_projection, hydrate_projection_with_source, BlobSource, FsBlobSource, HydrateError,
-    DEFAULT_MAX_HYDRATE_BYTES,
+    hydrate_projection_with_source, BlobSource, HydrateError, DEFAULT_MAX_HYDRATE_BYTES,
 };
 pub use ingest::ingest_bytes;
 #[cfg(feature = "sqlite")]
@@ -25,6 +27,86 @@ use holix_core_verified::retrieval::RetrievalQueryCore;
 use crate::blackboard::{retrieve_context, Blackboard, RetrievalBundle};
 use crate::lattice_index::ConceptLatticeIndex;
 use crate::store::IndexStore;
+
+/// Top-level error type for `holix-rs` with feature-gated backend variants.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolixError {
+    InvalidInput(String),
+    StaleProjection(String),
+    InvalidUtf8(String),
+    Hydrate(HydrateError),
+    Ingest(ingest::IngestError),
+    Lattice(lattice_index::LatticeError),
+    Store(store::StoreError),
+    #[cfg(feature = "fs-store")]
+    Io(String),
+    #[cfg(feature = "fs-store")]
+    StoreManager(store_manager::StoreError),
+    #[cfg(feature = "sqlite")]
+    Sqlite(String),
+    #[cfg(feature = "orion-mem")]
+    Orion(String),
+    #[cfg(feature = "m2v")]
+    M2v(String),
+}
+
+impl std::fmt::Display for HolixError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::StaleProjection(msg) => write!(f, "stale projection: {msg}"),
+            Self::InvalidUtf8(msg) => write!(f, "invalid UTF-8: {msg}"),
+            Self::Hydrate(e) => write!(f, "hydrate error: {e:?}"),
+            Self::Ingest(e) => write!(f, "ingest error: {e:?}"),
+            Self::Lattice(e) => write!(f, "lattice error: {e:?}"),
+            Self::Store(e) => write!(f, "store error: {e:?}"),
+            #[cfg(feature = "fs-store")]
+            Self::Io(msg) => write!(f, "io error: {msg}"),
+            #[cfg(feature = "fs-store")]
+            Self::StoreManager(e) => write!(f, "{e}"),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(msg) => write!(f, "sqlite error: {msg}"),
+            #[cfg(feature = "orion-mem")]
+            Self::Orion(msg) => write!(f, "orion error: {msg}"),
+            #[cfg(feature = "m2v")]
+            Self::M2v(msg) => write!(f, "m2v error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for HolixError {}
+
+impl From<HydrateError> for HolixError {
+    fn from(err: HydrateError) -> Self {
+        Self::Hydrate(err)
+    }
+}
+
+impl From<ingest::IngestError> for HolixError {
+    fn from(err: ingest::IngestError) -> Self {
+        Self::Ingest(err)
+    }
+}
+
+impl From<lattice_index::LatticeError> for HolixError {
+    fn from(err: lattice_index::LatticeError) -> Self {
+        Self::Lattice(err)
+    }
+}
+
+impl From<store::StoreError> for HolixError {
+    fn from(err: store::StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+#[cfg(feature = "fs-store")]
+impl From<store_manager::StoreError> for HolixError {
+    fn from(err: store_manager::StoreError) -> Self {
+        Self::StoreManager(err)
+    }
+}
 
 /// Unified Layer 2 index runtime combining the asset store, concept lattice, and discovery blackboard.
 #[derive(Debug, Default)]
@@ -175,5 +257,34 @@ mod tests {
             evidence_proj_ids: vec![md_ids[0], code_ids[0]],
         });
         assert_eq!(rt.blackboard.by_concept(42).len(), 1);
+    }
+
+    #[test]
+    fn zero_fs_core_compiles_with_no_default_features_and_gates_errors() {
+        let err = super::HolixError::InvalidInput("bad arg".to_string());
+        match err {
+            super::HolixError::InvalidInput(msg) => assert_eq!(msg, "bad arg"),
+            _ => unreachable!(),
+        }
+        #[cfg(feature = "fs-store")]
+        {
+            let io_err = super::HolixError::Io("disk".to_string());
+            assert!(io_err.to_string().contains("disk"));
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            let sql_err = super::HolixError::Sqlite("sql".to_string());
+            assert!(sql_err.to_string().contains("sql"));
+        }
+        #[cfg(feature = "orion-mem")]
+        {
+            let orion_err = super::HolixError::Orion("hnsw".to_string());
+            assert!(orion_err.to_string().contains("hnsw"));
+        }
+        #[cfg(feature = "m2v")]
+        {
+            let m2v_err = super::HolixError::M2v("weights".to_string());
+            assert!(m2v_err.to_string().contains("weights"));
+        }
     }
 }
