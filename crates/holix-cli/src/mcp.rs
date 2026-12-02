@@ -1758,6 +1758,23 @@ pub(crate) fn handle_federated_tool_call(
                 total_concepts += repo.cache.snap.concept_nodes.len();
                 total_blackboard += repo.cache.snap.blackboard.len();
 
+                let mut edges_by_dst: std::collections::HashMap<
+                    u32,
+                    Vec<&(NodeRefCore, u32, holix_core_verified::lattice::EdgeRole)>,
+                > = std::collections::HashMap::new();
+                for edge in &repo.cache.snap.edges {
+                    edges_by_dst.entry(edge.1).or_default().push(edge);
+                }
+                let mut bb_by_concept: std::collections::HashMap<
+                    u32,
+                    Vec<&holix_rs::blackboard::BlackboardEntry>,
+                > = std::collections::HashMap::new();
+                for entry in &repo.cache.snap.blackboard {
+                    if let Some(cid) = entry.concept_node_id {
+                        bb_by_concept.entry(cid).or_default().push(entry);
+                    }
+                }
+
                 for (node, gist) in repo.cache.snap.concept_nodes.values() {
                     if concepts_out.len() >= limit {
                         break;
@@ -1768,56 +1785,75 @@ pub(crate) fn handle_federated_tool_call(
                         }
                     }
 
-                    let mut upward_edges = Vec::new();
-                    let mut evidence_set = std::collections::BTreeSet::new();
-                    for (src, dst_id, role) in &repo.cache.snap.edges {
-                        if *dst_id != node.node_id {
+                    let concept_bb = bb_by_concept.get(&node.node_id);
+                    if let Some(q) = &q_lower {
+                        let label_or_gist = node.label.to_ascii_lowercase().contains(q)
+                            || gist.to_ascii_lowercase().contains(q);
+                        let note_matches = !label_or_gist
+                            && concept_bb.is_some_and(|entries| {
+                                entries.iter().any(|e| {
+                                    if let Some(aid) = effective_asset_id {
+                                        if e.asset_id != Some(aid) {
+                                            return false;
+                                        }
+                                    }
+                                    e.summary.to_ascii_lowercase().contains(q)
+                                        || e.author.to_ascii_lowercase().contains(q)
+                                })
+                            });
+                        if !label_or_gist && !note_matches {
                             continue;
                         }
-                        let edge_json = match *src {
-                            NodeRefCore::Projection {
-                                proj_id,
-                                is_only_opaque,
-                            } => {
-                                evidence_set.insert(proj_id);
-                                json!({
-                                    "source_type": "projection",
-                                    "source_id": proj_id,
-                                    "is_only_opaque": is_only_opaque,
+                    }
+
+                    let mut upward_edges = Vec::new();
+                    let mut evidence_set = std::collections::BTreeSet::new();
+                    if let Some(edges) = edges_by_dst.get(&node.node_id) {
+                        for (src, dst_id, role) in edges {
+                            let edge_json = match *src {
+                                NodeRefCore::Projection {
+                                    proj_id,
+                                    is_only_opaque,
+                                } => {
+                                    evidence_set.insert(proj_id);
+                                    json!({
+                                        "source_type": "projection",
+                                        "source_id": proj_id,
+                                        "is_only_opaque": is_only_opaque,
+                                        "target_node_id": dst_id,
+                                        "role": format!("{role:?}"),
+                                    })
+                                }
+                                NodeRefCore::Concept { node_id: src_id, rank } => json!({
+                                    "source_type": "concept",
+                                    "source_id": src_id,
+                                    "source_rank": rank,
                                     "target_node_id": dst_id,
                                     "role": format!("{role:?}"),
-                                })
-                            }
-                            NodeRefCore::Concept { node_id: src_id, rank } => json!({
-                                "source_type": "concept",
-                                "source_id": src_id,
-                                "source_rank": rank,
-                                "target_node_id": dst_id,
-                                "role": format!("{role:?}"),
-                            }),
-                        };
-                        upward_edges.push(edge_json);
+                                }),
+                            };
+                            upward_edges.push(edge_json);
+                        }
                     }
 
                     let mut notes = Vec::new();
-                    for entry in &repo.cache.snap.blackboard {
-                        if entry.concept_node_id != Some(node.node_id) {
-                            continue;
-                        }
-                        if let Some(aid) = effective_asset_id {
-                            if entry.asset_id != Some(aid) {
-                                continue;
+                    if let Some(entries) = concept_bb {
+                        for entry in entries {
+                            if let Some(aid) = effective_asset_id {
+                                if entry.asset_id != Some(aid) {
+                                    continue;
+                                }
                             }
+                            for &pid in &entry.evidence_proj_ids {
+                                evidence_set.insert(pid);
+                            }
+                            notes.push(json!({
+                                "author": entry.author,
+                                "asset_id": entry.asset_id,
+                                "summary": entry.summary,
+                                "evidence_proj_ids": entry.evidence_proj_ids,
+                            }));
                         }
-                        for &pid in &entry.evidence_proj_ids {
-                            evidence_set.insert(pid);
-                        }
-                        notes.push(json!({
-                            "author": entry.author,
-                            "asset_id": entry.asset_id,
-                            "summary": entry.summary,
-                            "evidence_proj_ids": entry.evidence_proj_ids,
-                        }));
                     }
 
                     if let Some(aid) = effective_asset_id {
@@ -1828,23 +1864,6 @@ pub(crate) fn handle_federated_tool_call(
                                 .is_some_and(|p| p.asset_id == aid)
                         });
                         if notes.is_empty() && !has_asset_evidence {
-                            continue;
-                        }
-                    }
-
-                    if let Some(q) = &q_lower {
-                        let note_matches = notes.iter().any(|n| {
-                            n["summary"]
-                                .as_str()
-                                .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-                                || n["author"]
-                                    .as_str()
-                                    .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-                        });
-                        let matches = node.label.to_ascii_lowercase().contains(q)
-                            || gist.to_ascii_lowercase().contains(q)
-                            || note_matches;
-                        if !matches {
                             continue;
                         }
                     }
