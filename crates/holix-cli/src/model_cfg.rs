@@ -6,15 +6,15 @@ use holix_rs::semantic::M2vEmbedder;
 use holix_rs::semantic::{Embedder, FeatureHashEmbedder};
 use holix_rs::store_manager::StoreManifest;
 
-/// Maps short user-facing aliases (`base`, `code`, `retrieval`, `fast`) to canonical `.m2v` IDs.
+/// Maps short user-facing aliases (`code`, `base`, `retrieval`, `fast`, `blink-code-16m-256`)
+/// to the canonical `m2v:blink-code-16m-256` artifact ID, or `feature_hash:64` for `hash`.
 pub fn resolve_model_alias(spec: &str) -> String {
     let trimmed = spec.trim();
     match trimmed {
         "hash" | "feature_hash:64" => "feature_hash:64".to_string(),
-        "base" => "m2v:blink-8m-256".to_string(),
-        "code" => "m2v:potion-code-16m-256".to_string(),
-        "retrieval" => "m2v:potion-retrieval-32m-256".to_string(),
-        "fast" => "m2v:potion-base-2m-256".to_string(),
+        "code" | "base" | "retrieval" | "fast" | "blink-code-16m-256" => {
+            "m2v:blink-code-16m-256".to_string()
+        }
         other if Path::new(other).is_file() => format!("m2v:{other}"),
         other if other.starts_with("m2v:") => other.to_string(),
         other => format!("m2v:{other}"),

@@ -32,7 +32,7 @@ ast-bundle = ["lang-c", "lang-rust", "lang-python", "lang-typescript"]
 tree-sitter-ast = ["ast-bundle"]
 
 [dependencies]
-holix-core-verified = { version = "2.0.0", path = "../holix-core-verified" }
+holix-core-verified = { version = "2.1.0", path = "../holix-core-verified" }
 lopdf = { version = "0.47.0", default-features = false, optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 calamine = { version = "0.38", optional = true }

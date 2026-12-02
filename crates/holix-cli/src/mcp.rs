@@ -478,6 +478,9 @@ pub(crate) struct ServeCache {
     pub(crate) lattice: ConceptLatticeIndex,
     pub(crate) router: Option<holix_rs::semantic::OrionRouter>,
     router_stamp: Option<DbStamp>,
+    embedder: Option<(String, std::sync::Arc<dyn holix_rs::semantic::Embedder>)>,
+    pinned_dim: Option<usize>,
+    warned_missing: bool,
 }
 
 fn db_stamp(db_path: &Path) -> DbStamp {
@@ -529,6 +532,36 @@ impl ServeCache {
         }
         self.router = holix_rs::semantic::OrionRouter::open(&vdb_path).ok();
         self.router_stamp = self.router.as_ref().map(|_| current);
+    }
+
+    pub(crate) fn resolve_embedder(
+        &mut self,
+        db_path: &Path,
+    ) -> (std::sync::Arc<dyn holix_rs::semantic::Embedder>, usize) {
+        let pinned = crate::model_cfg::read_pinned_manifest(db_path);
+        let pinned_id = pinned
+            .as_ref()
+            .map(|m| m.embedder_id.clone())
+            .unwrap_or_else(|| "feature_hash:64".to_string());
+        let router_dim = pinned.as_ref().map(|m| m.embedder_dim).unwrap_or(64);
+        if let Some((cached_id, cached)) = &self.embedder {
+            if cached_id == &pinned_id {
+                return (
+                    std::sync::Arc::clone(cached),
+                    self.pinned_dim.unwrap_or(router_dim),
+                );
+            }
+        }
+        let (embedder, warning) = crate::model_cfg::load_embedder_offline(&pinned_id);
+        if let Some(w) = warning {
+            if !self.warned_missing {
+                eprintln!("{w}");
+                self.warned_missing = true;
+            }
+        }
+        self.pinned_dim = Some(router_dim);
+        self.embedder = Some((pinned_id, std::sync::Arc::clone(&embedder)));
+        (embedder, router_dim)
     }
 }
 
@@ -1201,11 +1234,17 @@ pub(crate) fn handle_federated_tool_call(
                             let local_lexical = !lex_ids.is_empty();
                             if !any_lexical_hit || local_lexical {
                                 repo.cache.refresh_router(&db_path);
-                                if let Some(router) = repo.cache.router.as_ref() {
+                                let (embedder, router_dim) = repo.cache.resolve_embedder(&db_path);
+                                if let Some(router) = repo
+                                    .cache
+                                    .router
+                                    .as_ref()
+                                    .filter(|_| embedder.dim() == router_dim)
+                                {
                                     holix_rs::blackboard::retrieve_context_hybrid_with_lexical(
                                         &repo.cache.store,
                                         router,
-                                        &holix_rs::semantic::FeatureHashEmbedder,
+                                        embedder.as_ref(),
                                         query_core,
                                         64,
                                         q_str,
@@ -1627,18 +1666,21 @@ pub(crate) fn handle_federated_tool_call(
                 )
                 .map_err(|e| format!("{e:?}"))?;
                 annotation_id_out = Some(aid);
-                if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
-                    db_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join("router.vdb"),
-                ) {
-                    use holix_rs::semantic::{Embedder, FeatureHashEmbedder, SemanticId, SemanticKind, VectorRouter};
-                    if let Ok(vec) = FeatureHashEmbedder.embed(&format!("{tref} {summary}")) {
-                        let _ = router.upsert(
-                            SemanticId::new(SemanticKind::Annotation, aid as u64),
-                            &vec,
-                        );
+                let (embedder, router_dim) = cache.resolve_embedder(&db_path);
+                if embedder.dim() == router_dim {
+                    if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
+                        db_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("router.vdb"),
+                    ) {
+                        use holix_rs::semantic::{SemanticId, SemanticKind, VectorRouter};
+                        if let Ok(vec) = embedder.embed(&format!("{tref} {summary}")) {
+                            let _ = router.upsert(
+                                SemanticId::new(SemanticKind::Annotation, aid as u64),
+                                &vec,
+                            );
+                        }
                     }
                 }
                 cache.loaded = false;
@@ -2083,20 +2125,23 @@ pub(crate) fn handle_federated_tool_call(
                         linked_refs,
                     )
                     .map_err(|e| format!("{e:?}"))?;
-                    if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
-                        db_path
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join("router.vdb"),
-                    ) {
-                        use holix_rs::semantic::{
-                            Embedder, FeatureHashEmbedder, SemanticId, SemanticKind, VectorRouter,
-                        };
-                        if let Ok(vec) = FeatureHashEmbedder.embed(body) {
-                            let _ = router.upsert(
-                                SemanticId::new(SemanticKind::Blackboard, entry_id as u64),
-                                &vec,
-                            );
+                    let (embedder, router_dim) = fed.local.cache.resolve_embedder(&db_path);
+                    if embedder.dim() == router_dim {
+                        if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
+                            db_path
+                                .parent()
+                                .unwrap_or_else(|| Path::new("."))
+                                .join("router.vdb"),
+                        ) {
+                            use holix_rs::semantic::{
+                                SemanticId, SemanticKind, VectorRouter,
+                            };
+                            if let Ok(vec) = embedder.embed(body) {
+                                let _ = router.upsert(
+                                    SemanticId::new(SemanticKind::Blackboard, entry_id as u64),
+                                    &vec,
+                                );
+                            }
                         }
                     }
                     Ok(json!({ "entry_id": entry_id, "status": "active" }))
@@ -2414,15 +2459,8 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
-    if let Some(pinned) = crate::model_cfg::read_pinned_manifest(db_path) {
-        if pinned.embedder_id != "feature_hash:64" {
-            let (_embedder, warning) = crate::model_cfg::load_embedder_offline(&pinned.embedder_id);
-            if let Some(w) = warning {
-                eprintln!("{w}");
-            }
-        }
-    }
     let mut fed = FederatedCache::new(db_path);
+    let _ = fed.local.cache.resolve_embedder(db_path);
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();

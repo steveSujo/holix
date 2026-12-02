@@ -500,7 +500,7 @@ fn main() {
                 let default_model = model_cfg::read_user_default_model()
                     .unwrap_or_else(|| "feature_hash:64".to_string());
                 println!("default: {default_model}");
-                println!("aliases: base=blink-8m-256, code=potion-code-16m-256, retrieval=potion-retrieval-32m-256, fast=potion-base-2m-256, hash=feature_hash:64");
+                println!("aliases: code|base|retrieval|fast=blink-code-16m-256, hash=feature_hash:64");
                 if let Some(dir) = model_cfg::models_cache_dir() {
                     if let Ok(entries) = std::fs::read_dir(&dir) {
                         for entry in entries.flatten() {
@@ -655,8 +655,11 @@ fn extract_calls_for_projection(
     let Ok(src) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut cache = holix_rs::ast_queries::AstParserCache::new();
-    let res = cache.extract_captures(None, lang, &src);
+    thread_local! {
+        static CLI_AST_CACHE: std::cell::RefCell<holix_rs::ast_queries::AstParserCache> =
+            std::cell::RefCell::new(holix_rs::ast_queries::AstParserCache::new());
+    }
+    let res = CLI_AST_CACHE.with(|cell| cell.borrow_mut().extract_captures(None, lang, &src));
     let sb = start_char as usize;
     let eb = end_char as usize;
     res.symbols
@@ -792,7 +795,8 @@ pub(crate) fn sync_router_from_snapshot_with_embedder(
     }
     let mut count = 0usize;
     for (&pid, proj) in &snap.projections {
-        if let Ok(vec) = embedder.embed(&proj.label) {
+        let embed_text = build_embed_text(snap, proj);
+        if let Ok(vec) = embedder.embed(&embed_text) {
             router
                 .upsert(SemanticId::new(SemanticKind::Fold, u64::from(pid)), &vec)
                 .map_err(|e| e.to_string())?;

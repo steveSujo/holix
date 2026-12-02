@@ -1861,7 +1861,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
         let _ = std::fs::remove_dir_all(&base);
         let models_dir = base.join(".holix").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        let model_file = models_dir.join("potion-code-16m-256.m2v");
+        let model_file = models_dir.join("blink-code-16m-256.m2v");
         std::fs::write(&model_file, b"corrupt-m2v").unwrap();
 
         let list_incomplete = Command::new(exe)
@@ -1873,7 +1873,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
         assert!(list_incomplete.status.success());
         let list_txt = String::from_utf8_lossy(&list_incomplete.stdout);
         assert!(
-            list_txt.contains("potion-code-16m-256.m2v (incomplete)"),
+            list_txt.contains("blink-code-16m-256.m2v (incomplete)"),
             "expected incomplete marker, got: {list_txt}"
         );
 
@@ -1904,7 +1904,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
             .unwrap();
         let list_ready_txt = String::from_utf8_lossy(&list_ready.stdout);
         assert!(
-            list_ready_txt.contains("potion-code-16m-256.m2v (ready)"),
+            list_ready_txt.contains("blink-code-16m-256.m2v (ready)"),
             "expected ready marker, got: {list_ready_txt}"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -2418,7 +2418,7 @@ fn m2v_single_file_atomic_pull_verifies_crc32_and_pins_manifest() {
 
     // Also verify Arc<dyn Embedder> injection compiles cleanly.
     let emb_arc: Arc<dyn holix_rs::semantic::Embedder> = Arc::new(
-        holix_rs::semantic::M2vEmbedder::from_bytes(&m2v_bytes, "m2v:blink-8m-256").unwrap(),
+        holix_rs::semantic::M2vEmbedder::from_bytes(&m2v_bytes, "m2v:blink-code-16m-256").unwrap(),
     );
     assert_eq!(emb_arc.dim(), 256);
 
@@ -2489,33 +2489,69 @@ fn m2v_single_file_atomic_pull_verifies_crc32_and_pins_manifest() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // 3) Corrupting cached .m2v triggers replacement download.
-    let cached_m2v = home.join(".holix").join("models").join("blink-8m-256.m2v");
+    let cached_m2v = home.join(".holix").join("models").join("blink-code-16m-256.m2v");
     std::fs::write(&cached_m2v, b"corrupt-truncated").unwrap();
     let out3 = Command::new(exe)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("HF_ENDPOINT", &endpoint)
-        .args(["model", "pull", "base"])
+        .args(["model", "pull", "code"])
         .output()
         .unwrap();
     assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-    // 4) Ingest with --model base pins m2v:blink-8m-256:0x<crc32> in StoreManifest.
+    // 4) Ingest with --model code pins m2v:blink-code-16m-256:0x<crc32> in StoreManifest.
     let db_path = repo.join(".holix").join("index.db");
     let ingest = Command::new(exe)
         .current_dir(&repo)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .args(["--db", db_path.to_str().unwrap(), "ingest", "--model", "base", "."])
+        .args(["--db", db_path.to_str().unwrap(), "ingest", "--model", "code", "."])
         .output()
         .unwrap();
     assert!(ingest.status.success(), "{}", String::from_utf8_lossy(&ingest.stderr));
     let manifest_raw = std::fs::read_to_string(repo.join(".holix").join("manifest.json")).unwrap();
-    let expected_pin = format!("m2v:blink-8m-256:0x{crc:08x}");
+    let expected_pin = format!("m2v:blink-code-16m-256:0x{crc:08x}");
     assert!(manifest_raw.contains(&expected_pin), "manifest: {manifest_raw}");
 
-    // 5) Removing pinned .m2v degrades cleanly to FTS5 in holix serve.
+    // 4b) holix_discover + holix_annotate succeed using cached M2vEmbedder while .m2v is present.
+    let mut child_ok = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child_ok.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_annotate","arguments":{"target_ref":"holix://local/lib.rs#b:0-27","summary":"m2v_target note"}}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"holix_discover","arguments":{"query":"m2v_target","max_token_budget":512}}})).unwrap();
+    }
+    let ok_out = child_ok.wait_with_output().unwrap();
+    assert!(ok_out.status.success(), "{}", String::from_utf8_lossy(&ok_out.stderr));
+    let ok_stdout = String::from_utf8(ok_out.stdout).unwrap();
+    assert!(ok_stdout.contains("m2v_target_fn"), "stdout: {ok_stdout}");
+
+    // 4c) Legacy manifest embedder_id migration via `holix reindex --model blink-code-16m-256` preserves annotations.
+    let legacy_manifest = manifest_raw.replace(&expected_pin, "m2v:blink-8m-256:0x12345678");
+    std::fs::write(repo.join(".holix").join("manifest.json"), &legacy_manifest).unwrap();
+    let reindex_out = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "reindex", "--model", "blink-code-16m-256"])
+        .output()
+        .unwrap();
+    assert!(reindex_out.status.success(), "{}", String::from_utf8_lossy(&reindex_out.stderr));
+    let migrated_manifest = std::fs::read_to_string(repo.join(".holix").join("manifest.json")).unwrap();
+    assert!(migrated_manifest.contains(&expected_pin), "migrated manifest: {migrated_manifest}");
+
+    // 5) Removing pinned .m2v skips 256-dim router.vdb and degrades cleanly to FTS5 in holix serve.
     std::fs::remove_file(&cached_m2v).unwrap();
     let mut child = Command::new(exe)
         .current_dir(&repo)
