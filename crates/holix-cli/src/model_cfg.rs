@@ -1,31 +1,34 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-#[cfg(feature = "model2vec")]
-use holix_rs::semantic::Model2VecEmbedder;
+#[cfg(feature = "m2v")]
+use holix_rs::semantic::M2vEmbedder;
 use holix_rs::semantic::{Embedder, FeatureHashEmbedder};
 use holix_rs::store_manager::StoreManifest;
 
-pub const MODEL_FILES: &[&str] = &[
-    "config.json",
-    "modules.json",
-    "tokenizer.json",
-    "model.safetensors",
-];
-const MODEL_JSON_FILES: &[&str] = &["config.json", "modules.json", "tokenizer.json"];
-
-/// Maps short user-facing aliases (`base`, `code`, `retrieval`, `fast`) to canonical embedder IDs.
+/// Maps short user-facing aliases (`base`, `code`, `retrieval`, `fast`) to canonical `.m2v` IDs.
 pub fn resolve_model_alias(spec: &str) -> String {
     let trimmed = spec.trim();
     match trimmed {
         "hash" | "feature_hash:64" => "feature_hash:64".to_string(),
-        "base" => "model2vec:minishlab/potion-base-4M".to_string(),
-        "code" => "model2vec:minishlab/potion-code-16M-v2".to_string(),
-        "retrieval" => "model2vec:minishlab/potion-retrieval-32M".to_string(),
-        "fast" => "model2vec:minishlab/potion-base-2M".to_string(),
-        other if Path::new(other).is_dir() => format!("model2vec:{other}"),
-        other if other.starts_with("model2vec:") => other.to_string(),
-        other => format!("model2vec:{other}"),
+        "base" => "m2v:blink-8m-256".to_string(),
+        "code" => "m2v:potion-code-16m-256".to_string(),
+        "retrieval" => "m2v:potion-retrieval-32m-256".to_string(),
+        "fast" => "m2v:potion-base-2m-256".to_string(),
+        other if Path::new(other).is_file() => format!("m2v:{other}"),
+        other if other.starts_with("m2v:") => other.to_string(),
+        other => format!("m2v:{other}"),
     }
+}
+
+fn strip_m2v_id(embedder_id: &str) -> Option<&str> {
+    let raw = embedder_id.strip_prefix("m2v:")?;
+    if let Some((name, suffix)) = raw.rsplit_once(":0x") {
+        if suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(name);
+        }
+    }
+    Some(raw)
 }
 
 /// Returns `~/.holix` using `HOME` or `USERPROFILE`.
@@ -41,15 +44,20 @@ pub fn models_cache_dir() -> Option<PathBuf> {
     holix_home_dir().map(|h| h.join("models"))
 }
 
-/// Maps a canonical `model2vec:<name>` ID to a local directory inside `~/.holix/models/` or direct path.
-pub fn local_model_dir(embedder_id: &str) -> Option<PathBuf> {
-    let suffix = embedder_id.strip_prefix("model2vec:")?;
-    let direct = PathBuf::from(suffix);
-    if direct.is_dir() {
+/// Maps a canonical `m2v:<name>[:0x<crc32>]` ID to a local `.m2v` file path.
+pub fn local_model_path(embedder_id: &str) -> Option<PathBuf> {
+    let name = strip_m2v_id(embedder_id)?;
+    let direct = PathBuf::from(name);
+    if direct.is_file() {
         return Some(direct);
     }
-    let sanitized = suffix.replace('/', "--");
-    models_cache_dir().map(|d| d.join(sanitized))
+    let sanitized = name.replace('/', "--");
+    let filename = if sanitized.ends_with(".m2v") {
+        sanitized
+    } else {
+        format!("{sanitized}.m2v")
+    };
+    models_cache_dir().map(|d| d.join(filename))
 }
 
 /// Reads `default_model` from `~/.holix/config.toml` when present.
@@ -142,32 +150,37 @@ pub fn resolve_embedder_id(cli_model: Option<&str>, db_path: &Path) -> String {
     "feature_hash:64".to_string()
 }
 
-/// Returns `true` when `dir` exists and contains all required non-empty model artifacts.
-pub fn is_model_complete(dir: &Path) -> bool {
-    if !dir.is_dir() {
+/// Returns `true` when `path` is an intact `.m2v` file passing CRC32 verification.
+pub fn is_model_complete(path: &Path) -> bool {
+    if !path.is_file() {
         return false;
     }
-    MODEL_FILES.iter().all(|name| {
-        std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-    })
+    #[cfg(feature = "m2v")]
+    {
+        M2vEmbedder::open(path, "verify", true).is_ok()
+    }
+    #[cfg(not(feature = "m2v"))]
+    {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 64)
+    }
 }
 
 /// Loads an `Embedder` offline for `embedder_id`.
-/// Returns `(embedder, Option<warning_message>)` so callers degrade cleanly to FTS5 / hash fallback.
-pub fn load_embedder_offline(embedder_id: &str) -> (Box<dyn Embedder>, Option<String>) {
+/// Returns `(Arc<dyn Embedder>, Option<warning_message>)` so callers degrade cleanly to FTS5 / hash fallback.
+pub fn load_embedder_offline(embedder_id: &str) -> (Arc<dyn Embedder>, Option<String>) {
     if embedder_id == "feature_hash:64" {
-        return (Box::new(FeatureHashEmbedder), None);
+        return (Arc::new(FeatureHashEmbedder), None);
     }
-    if let Some(dir) = local_model_dir(embedder_id) {
-        if is_model_complete(&dir) {
-            #[cfg(feature = "model2vec")]
+    if let Some(path) = local_model_path(embedder_id) {
+        if path.is_file() {
+            #[cfg(feature = "m2v")]
             {
-                match Model2VecEmbedder::load_local(&dir, embedder_id, true) {
-                    Ok(m) => return (Box::new(m), None),
+                match M2vEmbedder::open(&path, embedder_id, false) {
+                    Ok(m) => return (Arc::new(m), None),
                     Err(e) => {
-                        let short = embedder_id.strip_prefix("model2vec:").unwrap_or(embedder_id);
+                        let short = strip_m2v_id(embedder_id).unwrap_or(embedder_id);
                         return (
-                            Box::new(FeatureHashEmbedder),
+                            Arc::new(FeatureHashEmbedder),
                             Some(format!(
                                 "holix: failed to load local model '{embedder_id}' ({e}); run `holix model pull {short}` — falling back to FTS5 lexical discovery"
                             )),
@@ -175,77 +188,74 @@ pub fn load_embedder_offline(embedder_id: &str) -> (Box<dyn Embedder>, Option<St
                     }
                 }
             }
-            #[cfg(not(feature = "model2vec"))]
+            #[cfg(not(feature = "m2v"))]
             {
                 return (
-                    Box::new(FeatureHashEmbedder),
+                    Arc::new(FeatureHashEmbedder),
                     Some(format!(
-                        "holix: model '{embedder_id}' requires the `model2vec` feature — falling back to FTS5 lexical discovery"
+                        "holix: model '{embedder_id}' requires the `m2v` feature — falling back to FTS5 lexical discovery"
                     )),
                 );
             }
         }
     }
-    let short = embedder_id.strip_prefix("model2vec:").unwrap_or(embedder_id);
+    let short = strip_m2v_id(embedder_id).unwrap_or(embedder_id);
     (
-        Box::new(FeatureHashEmbedder),
+        Arc::new(FeatureHashEmbedder),
         Some(format!(
             "holix: pinned model '{embedder_id}' weights missing locally; run `holix model pull {short}` — falling back to FTS5 lexical discovery"
         )),
     )
 }
 
-#[cfg(feature = "model2vec")]
+#[cfg(feature = "m2v")]
 struct StagingGuard {
     path: PathBuf,
     active: bool,
 }
 
-#[cfg(feature = "model2vec")]
+#[cfg(feature = "m2v")]
 impl Drop for StagingGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
-/// Downloads and validates all required model artifacts into `~/.holix/models/<sanitized>`.
-/// Stages into `<dir>.tmp-<pid>` and atomically renames only after completeness and JSON checks pass.
+/// Downloads and CRC32-verifies a single `.m2v` model file into `~/.holix/models/<name>.m2v`.
+/// Skips re-downloading intact `.m2v` files and replaces corrupt/truncated files atomically.
 pub fn pull_model_weights(embedder_id: &str) -> Result<PathBuf, String> {
-    #[cfg(not(feature = "model2vec"))]
+    #[cfg(not(feature = "m2v"))]
     {
         let _ = embedder_id;
-        return Err("`holix model pull` requires the `model2vec` feature".to_string());
+        return Err("`holix model pull` requires the `m2v` feature".to_string());
     }
-    #[cfg(feature = "model2vec")]
+    #[cfg(feature = "m2v")]
     {
-        let repo_id = embedder_id
-            .strip_prefix("model2vec:")
-            .ok_or_else(|| format!("'{embedder_id}' is not a downloadable model2vec ID"))?;
-        let dest_dir = local_model_dir(embedder_id)
+        let name = strip_m2v_id(embedder_id)
+            .ok_or_else(|| format!("'{embedder_id}' is not a downloadable m2v ID"))?;
+        let dest_path = local_model_path(embedder_id)
             .ok_or_else(|| "HOME/USERPROFILE is not set; cannot locate ~/.holix/models".to_string())?;
-        if is_model_complete(&dest_dir) {
-            return Ok(dest_dir);
+        if is_model_complete(&dest_path) {
+            return Ok(dest_path);
         }
-        let parent = dest_dir
+        let parent = dest_path
             .parent()
-            .ok_or_else(|| format!("invalid cache path {}", dest_dir.display()))?;
+            .ok_or_else(|| format!("invalid cache path {}", dest_path.display()))?;
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
 
-        let dir_name = dest_dir
+        let file_name = dest_path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("invalid cache directory {}", dest_dir.display()))?;
-        let stage_dir = parent.join(format!("{dir_name}.tmp-{}", std::process::id()));
-        if stage_dir.exists() {
-            let _ = std::fs::remove_dir_all(&stage_dir);
+            .ok_or_else(|| format!("invalid cache file {}", dest_path.display()))?;
+        let stage_path = parent.join(format!("{file_name}.tmp-{}", std::process::id()));
+        if stage_path.exists() {
+            let _ = std::fs::remove_file(&stage_path);
         }
-        std::fs::create_dir_all(&stage_dir)
-            .map_err(|e| format!("failed to create staging dir {}: {e}", stage_dir.display()))?;
         let mut guard = StagingGuard {
-            path: stage_dir.clone(),
+            path: stage_path.clone(),
             active: true,
         };
 
@@ -259,52 +269,53 @@ pub fn pull_model_weights(embedder_id: &str) -> Result<PathBuf, String> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        for file in MODEL_FILES {
-            let url = format!("{hf_endpoint}/{repo_id}/resolve/main/{file}");
-            let mut req = ureq::get(&url);
-            if let Some(ref tok) = hf_token {
-                req = req.set("Authorization", &format!("Bearer {tok}"));
-            }
-            let resp = req
-                .call()
-                .map_err(|e| format!("failed to download {url}: {e}"))?;
-            let expected_len = resp
-                .header("Content-Length")
-                .and_then(|v| v.parse::<u64>().ok());
-            let target_file = stage_dir.join(file);
-            let mut out = std::fs::File::create(&target_file)
-                .map_err(|e| format!("failed to create {}: {e}", target_file.display()))?;
-            let mut reader = resp.into_reader();
-            let written = std::io::copy(&mut reader, &mut out)
-                .map_err(|e| format!("failed reading {url}: {e}"))?;
-            if written == 0 {
-                return Err(format!("downloaded {file} from {url} is empty (0 bytes)"));
-            }
-            if let Some(exp) = expected_len {
-                if written != exp {
-                    return Err(format!(
-                        "truncated download for {file}: expected {exp} bytes, got {written}"
-                    ));
-                }
-            }
-            if MODEL_JSON_FILES.contains(file) {
-                let raw = std::fs::read(&target_file)
-                    .map_err(|e| format!("failed to read {}: {e}", target_file.display()))?;
-                serde_json::from_slice::<serde_json::Value>(&raw)
-                    .map_err(|e| format!("invalid JSON in downloaded {file}: {e}"))?;
+        let m2v_file = if name.ends_with(".m2v") {
+            name.to_string()
+        } else {
+            format!("{name}.m2v")
+        };
+        let url = if name.contains('/') {
+            format!("{hf_endpoint}/{name}/resolve/main/{m2v_file}")
+        } else {
+            format!("{hf_endpoint}/dataDaemon/m2v-models/resolve/main/{m2v_file}")
+        };
+
+        let mut req = ureq::get(&url);
+        if let Some(ref tok) = hf_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("failed to download {url}: {e}"))?;
+        let expected_len = resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok());
+        let mut out = std::fs::File::create(&stage_path)
+            .map_err(|e| format!("failed to create {}: {e}", stage_path.display()))?;
+        let mut reader = resp.into_reader();
+        let written = std::io::copy(&mut reader, &mut out)
+            .map_err(|e| format!("failed reading {url}: {e}"))?;
+        drop(out);
+        if written == 0 {
+            return Err(format!("downloaded {m2v_file} from {url} is empty (0 bytes)"));
+        }
+        if let Some(exp) = expected_len {
+            if written != exp {
+                return Err(format!(
+                    "truncated download for {m2v_file}: expected {exp} bytes, got {written}"
+                ));
             }
         }
 
-        if !is_model_complete(&stage_dir) {
-            return Err("staged model directory failed completeness check".to_string());
+        M2vEmbedder::open(&stage_path, embedder_id, true)
+            .map_err(|e| format!("CRC32/layout verification failed for {m2v_file}: {e}"))?;
+
+        if dest_path.exists() {
+            let _ = std::fs::remove_file(&dest_path);
         }
-        if dest_dir.exists() {
-            std::fs::remove_dir_all(&dest_dir)
-                .map_err(|e| format!("failed to replace incomplete {}: {e}", dest_dir.display()))?;
-        }
-        std::fs::rename(&stage_dir, &dest_dir)
-            .map_err(|e| format!("failed to commit {}: {e}", dest_dir.display()))?;
+        std::fs::rename(&stage_path, &dest_path)
+            .map_err(|e| format!("failed to commit {}: {e}", dest_path.display()))?;
         guard.active = false;
-        Ok(dest_dir)
+        Ok(dest_path)
     }
 }

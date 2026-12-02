@@ -2273,3 +2273,217 @@ fn concepts_query_filters_before_scanning_edges_and_blackboard() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m2v_single_file_atomic_pull_verifies_crc32_and_pins_manifest() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn ieee_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        if hash == 0 { 1 } else { hash }
+    }
+
+    let dims = 256u32;
+    let tokens = ["m2v_target", "atomic", "pull", "fallback"];
+    let vocab_size = tokens.len() as u32;
+    let table_cap = 16u32;
+    let mut strings = Vec::new();
+    let mut slots = vec![0u8; (table_cap as usize) * 16];
+    for (idx, tok) in tokens.iter().enumerate() {
+        let str_off = strings.len() as u32;
+        strings.extend_from_slice(tok.as_bytes());
+        let hash = fnv1a_64(tok.as_bytes());
+        let mut slot_idx = (hash as usize) & ((table_cap as usize) - 1);
+        while slots[slot_idx * 16..slot_idx * 16 + 8] != [0u8; 8] {
+            slot_idx = (slot_idx + 1) & ((table_cap as usize) - 1);
+        }
+        let base = slot_idx * 16;
+        slots[base..base + 8].copy_from_slice(&hash.to_le_bytes());
+        slots[base + 8..base + 12].copy_from_slice(&str_off.to_le_bytes());
+        slots[base + 12..base + 14].copy_from_slice(&(tok.len() as u16).to_le_bytes());
+        slots[base + 14..base + 16].copy_from_slice(&(idx as u16).to_le_bytes());
+    }
+    let vocab_offset = 64u64;
+    let strings_offset = vocab_offset + slots.len() as u64;
+    let scales_offset = strings_offset + strings.len() as u64;
+    let mut weights_offset = scales_offset + (vocab_size as u64) * 4;
+    while !weights_offset.is_multiple_of(32) {
+        weights_offset += 1;
+    }
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&slots);
+    payload.extend_from_slice(&strings);
+    for _ in 0..vocab_size {
+        payload.extend_from_slice(&1.0f32.to_le_bytes());
+    }
+    while (64 + payload.len()) < weights_offset as usize {
+        payload.push(0);
+    }
+    for r in 0..vocab_size as usize {
+        for c in 0..dims as usize {
+            let w: i8 = if c == (r * 37) % (dims as usize) { 100 } else { 5 };
+            payload.push(w as u8);
+        }
+    }
+    let crc = ieee_crc32(&payload);
+    let mut m2v_bytes = Vec::with_capacity(64 + payload.len());
+    m2v_bytes.extend_from_slice(b"M2V_DATA");
+    m2v_bytes.extend_from_slice(&1u16.to_le_bytes());
+    m2v_bytes.extend_from_slice(&0u16.to_le_bytes());
+    m2v_bytes.extend_from_slice(&dims.to_le_bytes());
+    m2v_bytes.extend_from_slice(&vocab_size.to_le_bytes());
+    m2v_bytes.extend_from_slice(&table_cap.to_le_bytes());
+    m2v_bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    m2v_bytes.extend_from_slice(&crc.to_le_bytes());
+    m2v_bytes.extend_from_slice(&vocab_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&strings_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&scales_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&weights_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&payload);
+
+    // Also verify Arc<dyn Embedder> injection compiles cleanly.
+    let emb_arc: Arc<dyn holix_rs::semantic::Embedder> = Arc::new(
+        holix_rs::semantic::M2vEmbedder::from_bytes(&m2v_bytes, "m2v:blink-8m-256").unwrap(),
+    );
+    assert_eq!(emb_arc.dim(), 256);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_bg = Arc::clone(&hits);
+    let stop_bg = Arc::clone(&stop);
+    let bytes_bg = m2v_bytes.clone();
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes_bg.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&bytes_bg);
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base = std::env::temp_dir().join("holix_tdd_m19_003_m2v_pull");
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn m2v_target_fn() {}\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let endpoint = format!("http://{addr}");
+
+    // 1) Initial pull downloads and verifies CRC32.
+    let out1 = Command::new(exe)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HF_ENDPOINT", &endpoint)
+        .args(["model", "pull", "base"])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2) Second pull skips re-download on intact .m2v.
+    let out2 = Command::new(exe)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HF_ENDPOINT", &endpoint)
+        .args(["model", "pull", "base"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3) Corrupting cached .m2v triggers replacement download.
+    let cached_m2v = home.join(".holix").join("models").join("blink-8m-256.m2v");
+    std::fs::write(&cached_m2v, b"corrupt-truncated").unwrap();
+    let out3 = Command::new(exe)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HF_ENDPOINT", &endpoint)
+        .args(["model", "pull", "base"])
+        .output()
+        .unwrap();
+    assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 4) Ingest with --model base pins m2v:blink-8m-256:0x<crc32> in StoreManifest.
+    let db_path = repo.join(".holix").join("index.db");
+    let ingest = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "ingest", "--model", "base", "."])
+        .output()
+        .unwrap();
+    assert!(ingest.status.success(), "{}", String::from_utf8_lossy(&ingest.stderr));
+    let manifest_raw = std::fs::read_to_string(repo.join(".holix").join("manifest.json")).unwrap();
+    let expected_pin = format!("m2v:blink-8m-256:0x{crc:08x}");
+    assert!(manifest_raw.contains(&expected_pin), "manifest: {manifest_raw}");
+
+    // 5) Removing pinned .m2v degrades cleanly to FTS5 in holix serve.
+    std::fs::remove_file(&cached_m2v).unwrap();
+    let mut child = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_discover","arguments":{"query":"m2v_target_fn","max_token_budget":512}}})).unwrap();
+    }
+    let serve_out = child.wait_with_output().unwrap();
+    assert!(serve_out.status.success(), "{}", String::from_utf8_lossy(&serve_out.stderr));
+    let stderr = String::from_utf8_lossy(&serve_out.stderr);
+    assert!(stderr.contains("holix model pull"), "stderr: {stderr}");
+    let stdout = String::from_utf8(serve_out.stdout).unwrap();
+    assert!(stdout.contains("m2v_target_fn"), "stdout: {stdout}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&base);
+}

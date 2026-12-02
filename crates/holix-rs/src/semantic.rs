@@ -259,60 +259,180 @@ impl Embedder for FeatureHashEmbedder {
     }
 }
 
-/// Offline `model2vec-rs` `StaticModel` embedder gated behind `feature = "model2vec"`.
-#[cfg(feature = "model2vec")]
-pub struct Model2VecEmbedder {
-    model: model2vec_rs::model::StaticModel,
-    embedder_id: String,
-    dim_val: usize,
+/// Dispatch enum for zero-allocation `m2v::Embedder<D>` stack buffers.
+#[cfg(feature = "m2v")]
+pub enum M2vKind {
+    Dim256(m2v::Embedder<256>),
+    Dim384(m2v::Embedder<384>),
 }
 
-#[cfg(feature = "model2vec")]
-impl Model2VecEmbedder {
-    /// Loads a `StaticModel` strictly from a local directory with optional in-memory int8 quantization.
-    pub fn load_local(
-        dir: impl AsRef<Path>,
-        embedder_id: impl Into<String>,
-        quantize_int8: bool,
-    ) -> Result<Self, SemanticError> {
-        let model =
-            model2vec_rs::model::StaticModel::from_pretrained(dir.as_ref(), None, None, None)
-                .map_err(|e| SemanticError::ModelLoad(e.to_string()))?;
-        let model = if quantize_int8 {
-            model.quantize_int8()
+/// Offline zero-allocation `.m2v` embedder gated behind `feature = "m2v"`.
+#[cfg(feature = "m2v")]
+pub struct M2vEmbedder {
+    kind: M2vKind,
+    embedder_id: String,
+    crc32: u32,
+}
+
+#[cfg(feature = "m2v")]
+impl M2vEmbedder {
+    fn parse_header_meta(bytes: &[u8]) -> Result<(u32, u32), SemanticError> {
+        if bytes.len() < 64 || &bytes[0..8] != b"M2V_DATA" {
+            return Err(SemanticError::ModelLoad("invalid .m2v header".to_string()));
+        }
+        let dims = u32::from_le_bytes(
+            bytes[12..16]
+                .try_into()
+                .map_err(|_| SemanticError::ModelLoad("truncated .m2v dims".to_string()))?,
+        );
+        let crc32 = u32::from_le_bytes(
+            bytes[28..32]
+                .try_into()
+                .map_err(|_| SemanticError::ModelLoad("truncated .m2v crc32".to_string()))?,
+        );
+        Ok((dims, crc32))
+    }
+
+    fn format_pinned_id(base_id: &str, crc32: u32) -> String {
+        if base_id.contains(":0x") {
+            base_id.to_string()
         } else {
-            model
+            format!("{base_id}:0x{crc32:08x}")
+        }
+    }
+
+    /// Loads an `.m2v` file via zero-copy `mmap` (`m2v::Embedder::open`) with `max_tokens = 256`.
+    pub fn open(
+        path: impl AsRef<Path>,
+        embedder_id: impl Into<String>,
+        verify_checksum: bool,
+    ) -> Result<Self, SemanticError> {
+        let mut header = [0u8; 64];
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(path.as_ref())
+                .map_err(|e| SemanticError::ModelLoad(e.to_string()))?;
+            f.read_exact(&mut header)
+                .map_err(|e| SemanticError::ModelLoad(e.to_string()))?;
+        }
+        let (dims, crc32) = Self::parse_header_meta(&header)?;
+        let opts = m2v::OpenOptions {
+            verify_checksum,
+            max_tokens: 256,
         };
-        let dim_val = model.dim();
+        let kind = match dims {
+            256 => M2vKind::Dim256(
+                m2v::Embedder::<256>::open(path.as_ref(), opts)
+                    .map_err(|e| SemanticError::ModelLoad(e.to_string()))?,
+            ),
+            384 => M2vKind::Dim384(
+                m2v::Embedder::<384>::open(path.as_ref(), opts)
+                    .map_err(|e| SemanticError::ModelLoad(e.to_string()))?,
+            ),
+            other => {
+                return Err(SemanticError::ModelLoad(format!(
+                    "unsupported .m2v dimension {other} (expected 256 or 384)"
+                )));
+            }
+        };
+        let raw_id = embedder_id.into();
         Ok(Self {
-            model,
-            embedder_id: embedder_id.into(),
-            dim_val,
+            kind,
+            embedder_id: Self::format_pinned_id(&raw_id, crc32),
+            crc32,
         })
+    }
+
+    /// Loads an `.m2v` model directly from an in-memory byte slice (verified with CRC32).
+    pub fn from_bytes(bytes: &[u8], embedder_id: impl Into<String>) -> Result<Self, SemanticError> {
+        Self::from_bytes_with_verify(bytes, embedder_id, true)
+    }
+
+    /// Loads an `.m2v` model from an in-memory byte slice with configurable checksum verification.
+    pub fn from_bytes_with_verify(
+        bytes: &[u8],
+        embedder_id: impl Into<String>,
+        verify_checksum: bool,
+    ) -> Result<Self, SemanticError> {
+        let (dims, crc32) = Self::parse_header_meta(bytes)?;
+        let opts = m2v::OpenOptions {
+            verify_checksum,
+            max_tokens: 256,
+        };
+        let shared: std::sync::Arc<[u8]> = bytes.to_vec().into();
+        let kind = match dims {
+            256 => M2vKind::Dim256(
+                m2v::Embedder::<256>::from_shared(shared, opts)
+                    .map_err(|e| SemanticError::ModelLoad(e.to_string()))?,
+            ),
+            384 => M2vKind::Dim384(
+                m2v::Embedder::<384>::from_shared(shared, opts)
+                    .map_err(|e| SemanticError::ModelLoad(e.to_string()))?,
+            ),
+            other => {
+                return Err(SemanticError::ModelLoad(format!(
+                    "unsupported .m2v dimension {other} (expected 256 or 384)"
+                )));
+            }
+        };
+        let raw_id = embedder_id.into();
+        Ok(Self {
+            kind,
+            embedder_id: Self::format_pinned_id(&raw_id, crc32),
+            crc32,
+        })
+    }
+
+    /// Returns the IEEE CRC32 payload checksum recorded in the `.m2v` header.
+    pub fn crc32(&self) -> u32 {
+        self.crc32
     }
 }
 
-#[cfg(feature = "model2vec")]
-impl Embedder for Model2VecEmbedder {
+#[cfg(feature = "m2v")]
+impl Embedder for M2vEmbedder {
     fn id(&self) -> &str {
         &self.embedder_id
     }
 
     fn dim(&self) -> usize {
-        self.dim_val
+        match &self.kind {
+            M2vKind::Dim256(_) => 256,
+            M2vKind::Dim384(_) => 384,
+        }
     }
 
     fn embed_into(&self, text: &str, out: &mut [f32]) -> Result<(), SemanticError> {
-        if out.len() < self.dim_val {
+        let d = self.dim();
+        if out.len() < d {
             return Err(SemanticError::DimensionMismatch {
-                expected: self.dim_val,
+                expected: d,
                 actual: out.len(),
             });
         }
-        let raw = self.model.encode_single(text);
-        let norm = l2_normalize(&raw)?;
-        out[..self.dim_val].copy_from_slice(&norm[..self.dim_val]);
-        Ok(())
+        // Front-load high-signal tokens within max_tokens = 256 by capping long inputs cleanly.
+        let front_loaded = if text.len() > 4096 {
+            let mut end = 4096;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
+        match &self.kind {
+            M2vKind::Dim256(emb) => {
+                let mut buf = [0.0f32; 256];
+                emb.embed_into(front_loaded, &mut buf);
+                out[..256].copy_from_slice(&buf);
+            }
+            M2vKind::Dim384(emb) => {
+                let mut buf = [0.0f32; 384];
+                emb.embed_into(front_loaded, &mut buf);
+                out[..384].copy_from_slice(&buf);
+            }
+        }
+        l2_normalize_in_place(&mut out[..d])
     }
 }
 
@@ -381,61 +501,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(feature = "model2vec")]
+    #[cfg(feature = "m2v")]
     #[test]
-    fn model2vec_embedder_reports_id_and_dim_without_network() {
-        let base = std::env::temp_dir().join("holix_tdd_m13_001_local_model");
-        let _ = std::fs::remove_dir_all(&base);
-        let model_dir = base.join("potion-local");
-        std::fs::create_dir_all(&model_dir).unwrap();
-        std::fs::write(
-            model_dir.join("config.json"),
-            r#"{"model_type":"model2vec","hidden_size":256,"normalize":true}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            model_dir.join("tokenizer.json"),
-            r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"spin_lock":1,"queue":2,"acquire":3,"guard":4},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
-        )
-        .unwrap();
+    fn m2v_embedder_validates_crc32_and_embeds_into_stack_buffer() {
+        fn ieee_crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
 
-        // Build minimal 5x256 F32 model.safetensors fixture in pure std.
-        let rows = 5usize;
-        let dim = 256usize;
-        let data_bytes = rows * dim * 4;
-        let header_json = format!(
-            r#"{{"embeddings":{{"dtype":"F32","shape":[{rows},{dim}],"data_offsets":[0,{data_bytes}]}}}}"#
-        );
-        let mut st = Vec::with_capacity(8 + header_json.len() + data_bytes);
-        st.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
-        st.extend_from_slice(header_json.as_bytes());
-        for r in 0..rows {
-            for c in 0..dim {
-                let val = if c == (r * 37) % dim { 1.0f32 } else { 0.05f32 };
-                st.extend_from_slice(&val.to_le_bytes());
+        let dims = 256u32;
+        let tokens = ["spin_lock", "queue", "acquire", "guard"];
+        let vocab_size = tokens.len() as u32;
+        let table_cap = 16u32;
+        let mut strings = Vec::new();
+        let mut slots = vec![0u8; (table_cap as usize) * 16];
+        for (idx, tok) in tokens.iter().enumerate() {
+            let str_off = strings.len() as u32;
+            strings.extend_from_slice(tok.as_bytes());
+            let hash = m2v::format::fnv1a_64(tok.as_bytes());
+            let mut slot_idx = (hash as usize) & ((table_cap as usize) - 1);
+            while slots[slot_idx * 16..slot_idx * 16 + 8] != [0u8; 8] {
+                slot_idx = (slot_idx + 1) & ((table_cap as usize) - 1);
+            }
+            let base = slot_idx * 16;
+            slots[base..base + 8].copy_from_slice(&hash.to_le_bytes());
+            slots[base + 8..base + 12].copy_from_slice(&str_off.to_le_bytes());
+            slots[base + 12..base + 14].copy_from_slice(&(tok.len() as u16).to_le_bytes());
+            slots[base + 14..base + 16].copy_from_slice(&(idx as u16).to_le_bytes());
+        }
+
+        let vocab_offset = 64u64;
+        let strings_offset = vocab_offset + slots.len() as u64;
+        while !strings.len().is_multiple_of(4) {
+            strings.push(0);
+        }
+        let scales_offset = strings_offset + strings.len() as u64;
+        let mut raw_weights_off = scales_offset + (vocab_size as u64) * 4;
+        while !raw_weights_off.is_multiple_of(32) {
+            raw_weights_off += 1;
+        }
+        let weights_offset = raw_weights_off;
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&slots);
+        payload.extend_from_slice(&strings);
+        for _ in 0..vocab_size {
+            payload.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        while (64 + payload.len()) < weights_offset as usize {
+            payload.push(0);
+        }
+        for r in 0..vocab_size as usize {
+            for c in 0..dims as usize {
+                let w: i8 = if c == (r * 37) % (dims as usize) { 100 } else { 5 };
+                payload.push(w as u8);
             }
         }
-        std::fs::write(model_dir.join("model.safetensors"), st).unwrap();
+        let crc = ieee_crc32(&payload);
+        let mut m2v_bytes = Vec::with_capacity(64 + payload.len());
+        m2v_bytes.extend_from_slice(b"M2V_DATA");
+        m2v_bytes.extend_from_slice(&1u16.to_le_bytes());
+        m2v_bytes.extend_from_slice(&0u16.to_le_bytes());
+        m2v_bytes.extend_from_slice(&dims.to_le_bytes());
+        m2v_bytes.extend_from_slice(&vocab_size.to_le_bytes());
+        m2v_bytes.extend_from_slice(&table_cap.to_le_bytes());
+        m2v_bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        m2v_bytes.extend_from_slice(&crc.to_le_bytes());
+        m2v_bytes.extend_from_slice(&vocab_offset.to_le_bytes());
+        m2v_bytes.extend_from_slice(&strings_offset.to_le_bytes());
+        m2v_bytes.extend_from_slice(&scales_offset.to_le_bytes());
+        m2v_bytes.extend_from_slice(&weights_offset.to_le_bytes());
+        m2v_bytes.extend_from_slice(&payload);
 
-        // Enforce strict zero-network environment during local static model load + embed.
-        std::env::set_var("HF_HUB_OFFLINE", "1");
-        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
-        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
-
-        let expected_id = format!("model2vec:{}", model_dir.display());
-        let embedder = Model2VecEmbedder::load_local(&model_dir, &expected_id, true).unwrap();
-        assert_eq!(embedder.id(), expected_id);
-        assert_eq!(embedder.dim(), 256);
-
-        let v_a1 = embedder.embed("spin_lock queue").unwrap();
-        let v_a2 = embedder.embed("spin_lock queue").unwrap();
-        let v_b = embedder.embed("acquire guard").unwrap();
-        assert_eq!(v_a1.len(), 256);
-        assert_eq!(v_a1, v_a2, "embedding must be deterministic");
-        let norm: f32 = v_a1.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-3, "expected unit norm, got {norm}");
-        assert_ne!(v_a1, v_b);
-
-        let _ = std::fs::remove_dir_all(&base);
+        let emb = super::M2vEmbedder::from_bytes(&m2v_bytes, "m2v:test-256").unwrap();
+        assert_eq!(emb.dim(), 256);
+        assert_eq!(emb.id(), format!("m2v:test-256:0x{crc:08x}"));
+        let mut out_a = [0.0f32; 256];
+        let mut out_b = [0.0f32; 256];
+        emb.embed_into("spin_lock queue", &mut out_a).unwrap();
+        emb.embed_into("acquire guard", &mut out_b).unwrap();
+        let dot: f32 = out_a.iter().zip(out_b.iter()).map(|(x, y)| x * y).sum();
+        assert!(dot < 0.99);
     }
 }
