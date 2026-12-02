@@ -122,14 +122,44 @@ impl IndexStore {
         self.candidates_matching(depth, None)
     }
 
+    /// Looks up a single projection's `CandidateCore` at `depth` in `O(1)` without scanning the store.
+    pub fn candidate_for_projection(&self, proj_id: u32, depth: usize) -> Option<CandidateCore> {
+        let proj = self.projection(proj_id)?;
+        let asset = self.assets.get(&proj.asset_id)?;
+        let token_count = proj.unfolded_tokens(depth)?;
+        Some(CandidateCore {
+            asset_id: proj.asset_id,
+            modality: proj.modality,
+            extractor_id: proj.extractor_id,
+            coord: proj.coord,
+            payload_len: asset.payload_len,
+            token_count,
+        })
+    }
+
     /// Builds `(proj_id, CandidateCore)` pairs at `depth`, optionally filtered case-insensitively by `query` against `asset.uri` and `proj.label`.
     pub fn candidates_matching(&self, depth: usize, query: Option<&str>) -> Vec<(u32, CandidateCore)> {
+        self.candidates_matching_for_asset(None, depth, query)
+    }
+
+    /// Builds `(proj_id, CandidateCore)` pairs at `depth`, filtering by `required_asset_id` before any string allocations.
+    pub fn candidates_matching_for_asset(
+        &self,
+        required_asset_id: Option<u64>,
+        depth: usize,
+        query: Option<&str>,
+    ) -> Vec<(u32, CandidateCore)> {
         let q_lower = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
         let mut out = Vec::new();
         for proj in &self.projections {
+            if let Some(req_aid) = required_asset_id {
+                if proj.asset_id != req_aid {
+                    continue;
+                }
+            }
             let Some(asset) = self.assets.get(&proj.asset_id) else {
                 continue;
             };

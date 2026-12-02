@@ -2020,3 +2020,129 @@ fn ingest_skips_dot_dirs_and_prunes_deleted_assets_under_target() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn discover_multi_word_query_uses_fts5_and_avoids_full_store_scans() {
+    let base = std::env::temp_dir().join(format!("holix_m18_003_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let holix_dir = base.join(".holix");
+    std::fs::create_dir_all(&holix_dir).unwrap();
+    let db_path = holix_dir.join("index.db");
+
+    let mut snap = holix_rs::persist::IndexSnapshot::default();
+    let mut pid: u32 = 1;
+    for aid in 1..=1000u64 {
+        let uri = format!("src/file_{aid:04}.rs");
+        snap.assets.insert(
+            aid,
+            (
+                holix_rs::store::AssetRecord {
+                    asset_id: aid,
+                    modality: holix_core_verified::coords::Modality::Text,
+                    payload_len: 100,
+                    uri,
+                    mtime_ms: 1,
+                    locator: None,
+                    immutable: true,
+                    tags: std::collections::BTreeMap::new(),
+                },
+                aid,
+            ),
+        );
+        for j in 0..50u32 {
+            let label = if aid == 42 && j == 0 {
+                "fn demo std::vec foo-bar needle_multi_word target".to_string()
+            } else {
+                format!("fn filler_{aid}_{j} unrelated_symbol_{j}")
+            };
+            snap.projections.insert(
+                pid,
+                holix_rs::store::FoldedProjection {
+                    id: pid,
+                    asset_id: aid,
+                    modality: holix_core_verified::coords::Modality::Text,
+                    extractor_id: 1,
+                    coord: holix_core_verified::coords::Coordinate::TextRange {
+                        start_char: 0,
+                        end_char: 10,
+                    },
+                    layer_tokens: vec![16],
+                    kinds: vec![holix_core_verified::tokens::TokenKind::Semantic],
+                    label,
+                },
+            );
+            pid += 1;
+        }
+    }
+    holix_rs::persist::save_snapshot(&db_path, &snap).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut send_and_read = |req: &Value| -> Value {
+        use std::io::BufRead;
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // Warm up server load (load_snapshot + snap.restore) once.
+    let warmup = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "tools/call",
+        "params": { "name": "holix_discover", "arguments": { "asset_id": 1, "max_token_budget": 128 } }
+    });
+    let _ = send_and_read(&warmup);
+
+    let reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "query": "needle_multi_word target", "max_token_budget": 256 } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "query": "std::vec foo-bar", "max_token_budget": 256 } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "asset_id": 42, "max_token_budget": 256 } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "ref": "holix://local/src/file_0042.rs#b:0-10", "max_token_budget": 256 } }
+        }),
+    ];
+
+    let t0 = std::time::Instant::now();
+    for (idx, r) in reqs.iter().enumerate() {
+        let resp = send_and_read(r);
+        assert!(resp.get("error").is_none(), "req {} error: {resp}", idx + 1);
+        let p: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            !p["projections"].as_array().unwrap().is_empty(),
+            "req {} expected hits, got: {p}",
+            idx + 1
+        );
+    }
+    let elapsed = t0.elapsed();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "4 discover calls on 50k projections took {:?}, expected < 6s",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

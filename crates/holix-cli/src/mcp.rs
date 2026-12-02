@@ -1092,21 +1092,40 @@ pub(crate) fn handle_federated_tool_call(
                 active_aliases.push(alias);
             }
 
-            let any_lexical_hit = query
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some_and(|q_str| {
-                    active_aliases.iter().any(|alias| {
-                        let r = if alias == "local" {
-                            Some(&fed.local)
-                        } else {
-                            fed.mounts.get(alias)
-                        };
-                        r.is_some_and(|repo| !repo.cache.store.candidates_matching(1, Some(q_str)).is_empty())
-                    })
-                });
+            let fts_ids_by_alias: std::collections::HashMap<String, Vec<u32>> = if asset_id.is_none()
+                && sel.parsed_ref.is_none()
+            {
+                if let Some(q_str) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                    active_aliases
+                        .iter()
+                        .filter_map(|alias| {
+                            let r = if alias == "local" {
+                                Some(&fed.local)
+                            } else {
+                                fed.mounts.get(alias)
+                            }?;
+                            let hits = holix_rs::persist::search_fts(
+                                &r.db_path,
+                                q_str,
+                                None,
+                                &required_tags,
+                                64,
+                            )
+                            .ok()?;
+                            let ids: Vec<u32> = hits.into_iter().map(|h| h.proj_id).collect();
+                            Some((alias.clone(), ids))
+                        })
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                }
+            } else {
+                std::collections::HashMap::new()
+            };
+            let any_lexical_hit = fts_ids_by_alias.values().any(|ids| !ids.is_empty());
 
             for alias in active_aliases {
+                let fts_ids_for_alias = fts_ids_by_alias.get(&alias).cloned();
                 let repo = repo_mut(fed, &alias)?;
 
                 let mut effective_asset_id = asset_id;
@@ -1155,28 +1174,59 @@ pub(crate) fn handle_federated_tool_call(
                         discovery_mode: true,
                     };
                     let db_path = repo.db_path.clone();
-                    let bundle = if let Some(q_str) =
+                    let bundle = if effective_asset_id.is_some() {
+                        holix_rs::blackboard::retrieve_context_with_tags(
+                            &repo.cache.store,
+                            query_core,
+                            64,
+                            effective_query,
+                            &required_tags,
+                        )
+                    } else if let Some(q_str) =
                         effective_query.map(str::trim).filter(|s| !s.is_empty())
                     {
-                        let local_lexical = !repo.cache.store.candidates_matching(1, Some(q_str)).is_empty();
-                        if !any_lexical_hit || local_lexical {
-                            repo.cache.refresh_router(&db_path);
-                            if let Some(router) = repo.cache.router.as_ref() {
-                                holix_rs::blackboard::retrieve_context_hybrid(
-                                    &repo.cache.store,
-                                    router,
-                                    &holix_rs::semantic::FeatureHashEmbedder,
-                                    query_core,
-                                    64,
-                                    q_str,
-                                    &required_tags,
-                                )
+                        let fts_ids = match fts_ids_for_alias {
+                            Some(ids) => Some(ids),
+                            None => holix_rs::persist::search_fts(
+                                &db_path,
+                                q_str,
+                                None,
+                                &required_tags,
+                                64,
+                            )
+                            .ok()
+                            .map(|hits| hits.into_iter().map(|h| h.proj_id).collect()),
+                        };
+                        if let Some(lex_ids) = fts_ids {
+                            let local_lexical = !lex_ids.is_empty();
+                            if !any_lexical_hit || local_lexical {
+                                repo.cache.refresh_router(&db_path);
+                                if let Some(router) = repo.cache.router.as_ref() {
+                                    holix_rs::blackboard::retrieve_context_hybrid_with_lexical(
+                                        &repo.cache.store,
+                                        router,
+                                        &holix_rs::semantic::FeatureHashEmbedder,
+                                        query_core,
+                                        64,
+                                        q_str,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                } else {
+                                    holix_rs::blackboard::retrieve_context_from_ids(
+                                        &repo.cache.store,
+                                        query_core,
+                                        64,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                }
                             } else {
-                                holix_rs::blackboard::retrieve_context_with_tags(
+                                holix_rs::blackboard::retrieve_context_from_ids(
                                     &repo.cache.store,
                                     query_core,
                                     64,
-                                    effective_query,
+                                    &lex_ids,
                                     &required_tags,
                                 )
                             }
@@ -1245,7 +1295,13 @@ pub(crate) fn handle_federated_tool_call(
                         }
                     }
                 }
-                intersections.extend(repo.cache.lattice.find_cross_document_intersections(&repo.cache.store));
+                if !repo.cache.snap.edges.is_empty() {
+                    intersections.extend(
+                        repo.cache
+                            .lattice
+                            .find_cross_document_intersections(&repo.cache.store),
+                    );
+                }
                 collect_concepts_and_blackboard(
                     repo,
                     effective_query,
