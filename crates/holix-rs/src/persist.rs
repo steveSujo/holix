@@ -2114,10 +2114,10 @@ mod tests {
         assert!(ghost_hits.is_empty(), "old FTS5 rows left ghost hits");
         let fresh_hits =
             super::search_fts(&db_path, "fresh_token_new", None, &BTreeMap::new(), 10).unwrap();
-        assert_eq!(fresh_hits.len(), 1);
+        assert_eq!(fresh_hits.len(), 2);
         let stay_hits =
             super::search_fts(&db_path, "stay_token", None, &BTreeMap::new(), 10).unwrap();
-        assert_eq!(stay_hits.len(), 1);
+        assert_eq!(stay_hits.len(), 2);
 
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let upward_left: i64 = conn

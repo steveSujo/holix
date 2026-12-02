@@ -69,6 +69,7 @@ pub fn resolve_scm_source(repo_root: Option<&Path>, lang: AstLang) -> (String, &
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedSymbol {
     pub name: String,
+    pub parent_name: Option<String>,
     pub doc: Option<String>,
     pub start_byte: usize,
     pub end_byte: usize,
@@ -240,16 +241,18 @@ impl AstParserCache {
         let idx_call = capture_names.iter().position(|n| *n == "fold.call");
         let idx_export = capture_names.iter().position(|n| *n == "fold.export");
 
-        let mut docs: Vec<(usize, String)> = Vec::new();
+        let mut docs: Vec<(usize, usize, String)> = Vec::new();
         let mut calls: Vec<(usize, String)> = Vec::new();
-        let mut raw_symbols: Vec<(usize, usize, String, bool)> = Vec::new();
+        let mut raw_symbols: Vec<(usize, usize, String, bool, bool, usize)> = Vec::new();
 
         let mut cursor = tree_sitter::QueryCursor::new();
         let mut matches = cursor.matches(&engine.query, tree.root_node(), source.as_bytes());
         while let Some(m) = matches.next() {
             let mut sym_span: Option<(usize, usize)> = None;
             let mut sym_name: Option<String> = None;
+            let mut sym_name_start: Option<usize> = None;
             let mut is_export = false;
+            let mut is_container = false;
             for cap in m.captures() {
                 let ci = cap.index as usize;
                 let text = cap
@@ -260,10 +263,22 @@ impl AstParserCache {
                     .to_string();
                 if Some(ci) == idx_symbol {
                     sym_span = Some((cap.node.start_byte(), cap.node.end_byte()));
+                    let kind = cap.node.kind();
+                    if matches!(
+                        kind,
+                        "impl_item"
+                            | "trait_item"
+                            | "class_definition"
+                            | "class_declaration"
+                            | "interface_declaration"
+                    ) {
+                        is_container = true;
+                    }
                 } else if Some(ci) == idx_name && !text.is_empty() {
                     sym_name = Some(text);
+                    sym_name_start = Some(cap.node.start_byte());
                 } else if Some(ci) == idx_doc && !text.is_empty() {
-                    docs.push((cap.node.end_byte(), text));
+                    docs.push((cap.node.start_byte(), cap.node.end_byte(), text));
                 } else if Some(ci) == idx_call && !text.is_empty() {
                     calls.push((cap.node.start_byte(), text));
                 } else if Some(ci) == idx_export {
@@ -282,18 +297,85 @@ impl AstParserCache {
                     .to_string();
                 let name = sym_name.unwrap_or(fallback_name);
                 if !name.is_empty() {
-                    raw_symbols.push((sb, eb, name, is_export));
+                    raw_symbols.push((
+                        sb,
+                        eb,
+                        name,
+                        is_export,
+                        is_container,
+                        sym_name_start.unwrap_or(sb),
+                    ));
                 }
             }
         }
 
-        raw_symbols.sort_by_key(|(sb, eb, _, _)| (*sb, *eb));
-        for (sb, eb, name, is_export) in raw_symbols {
-            let doc = docs
+        // Drop inner non-export duplicates wrapped by an export_statement with the same name.
+        let export_spans: Vec<(usize, usize, String)> = raw_symbols
+            .iter()
+            .filter(|(_, _, _, is_exp, _, _)| *is_exp)
+            .map(|(sb, eb, name, _, _, _)| (*sb, *eb, name.clone()))
+            .collect();
+        raw_symbols.retain(|(sb, eb, name, is_exp, _, _)| {
+            if *is_exp {
+                return true;
+            }
+            !export_spans
                 .iter()
-                .rev()
-                .find(|(end_b, _)| *end_b <= sb && sb.saturating_sub(*end_b) <= 8)
-                .map(|(_, d)| d.clone());
+                .any(|(esb, eeb, ename)| ename == name && *esb <= *sb && *eb <= *eeb)
+        });
+
+        raw_symbols.sort_by_key(|(sb, eb, _, _, _, _)| (*sb, *eb));
+        let containers: Vec<(usize, usize, String)> = raw_symbols
+            .iter()
+            .filter(|(_, _, _, _, is_c, _)| *is_c)
+            .map(|(sb, eb, name, _, _, _)| (*sb, *eb, name.clone()))
+            .collect();
+        let all_spans: Vec<(usize, usize)> =
+            raw_symbols.iter().map(|(sb, eb, _, _, _, _)| (*sb, *eb)).collect();
+
+        for (sb, eb, name, is_export, _, name_sb) in raw_symbols {
+            let parent_name = containers
+                .iter()
+                .filter(|(csb, ceb, cname)| {
+                    *csb <= sb && eb <= *ceb && (*csb, *ceb) != (sb, eb) && cname != &name
+                })
+                .max_by_key(|(csb, ceb, _)| (*csb, std::cmp::Reverse(*ceb)))
+                .map(|(_, _, cname)| cname.clone());
+
+            let body_doc = docs
+                .iter()
+                .find(|(dsb, deb, raw)| {
+                    is_body_docstring(raw)
+                        && *dsb > sb
+                        && *deb <= eb
+                        && !all_spans.iter().any(|(csb, ceb)| {
+                            *csb > sb && *ceb <= eb && *dsb >= *csb && *deb <= *ceb
+                        })
+                })
+                .map(|(_, _, raw)| clean_doc_text(raw));
+
+            let doc = body_doc.or_else(|| {
+                docs.iter()
+                    .rev()
+                    .find(|(dsb, deb, raw)| {
+                        if is_body_docstring(raw) {
+                            return false;
+                        }
+                        if *deb <= sb {
+                            source
+                                .get(*deb..sb)
+                                .is_some_and(is_doc_gap_valid)
+                        } else {
+                            *dsb >= sb
+                                && *deb <= name_sb
+                                && source
+                                    .get(*deb..name_sb)
+                                    .is_some_and(is_header_doc_gap_valid)
+                        }
+                    })
+                    .map(|(_, _, raw)| clean_doc_text(raw))
+            });
+
             let sym_calls: Vec<String> = calls
                 .iter()
                 .filter(|(pos, _)| *pos >= sb && *pos <= eb)
@@ -301,6 +383,7 @@ impl AstParserCache {
                 .collect();
             result.symbols.push(CapturedSymbol {
                 name,
+                parent_name,
                 doc,
                 start_byte: sb,
                 end_byte: eb,
@@ -320,4 +403,113 @@ impl AstParserCache {
     ) -> AstCaptureResult {
         AstCaptureResult::default()
     }
+}
+
+#[cfg(feature = "ast-core")]
+fn is_body_docstring(raw: &str) -> bool {
+    let t = raw.trim_start();
+    t.starts_with("\"\"\"") || t.starts_with("'''") || t.starts_with('"') || t.starts_with('\'')
+}
+
+#[cfg(feature = "ast-core")]
+fn clean_doc_text(raw: &str) -> String {
+    let t = raw.trim();
+    for delim in ["\"\"\"", "'''"] {
+        if t.len() >= 6 && t.starts_with(delim) && t.ends_with(delim) {
+            return t[3..t.len() - 3].trim().to_string();
+        }
+    }
+    if t.starts_with("/**") || t.starts_with("/*") {
+        let inner = t
+            .strip_prefix("/**")
+            .or_else(|| t.strip_prefix("/*"))
+            .unwrap_or(t);
+        let inner = inner.strip_suffix("*/").unwrap_or(inner);
+        return inner
+            .lines()
+            .map(|l| l.trim().trim_start_matches('*').trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    t.lines()
+        .map(|l| {
+            let l = l.trim();
+            l.strip_prefix("///")
+                .or_else(|| l.strip_prefix("//!"))
+                .or_else(|| l.strip_prefix("//"))
+                .unwrap_or(l)
+                .trim()
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(feature = "ast-core")]
+fn strip_attributes_and_ws(gap: &str) -> &str {
+    let mut rest = gap;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after_hash) = trimmed.strip_prefix("#[") {
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (idx, ch) in after_hash.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = end_idx {
+                rest = &after_hash[end..];
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+#[cfg(feature = "ast-core")]
+fn is_doc_gap_valid(gap: &str) -> bool {
+    strip_attributes_and_ws(gap).is_empty()
+}
+
+#[cfg(feature = "ast-core")]
+fn is_header_doc_gap_valid(gap: &str) -> bool {
+    let mut rest = strip_attributes_and_ws(gap);
+    while !rest.is_empty() {
+        if rest.starts_with("//") {
+            rest = rest
+                .split_once('\n')
+                .map(|(_, tail)| strip_attributes_and_ws(tail))
+                .unwrap_or("");
+            continue;
+        }
+        let next_ws = rest
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(rest.len());
+        let word = &rest[..next_ws];
+        if matches!(
+            word,
+            "pub" | "async" | "unsafe" | "const" | "fn" | "struct" | "enum" | "trait" | "impl"
+        ) {
+            rest = strip_attributes_and_ws(&rest[next_ws..]);
+            if rest.starts_with('(') {
+                if let Some(close) = rest.find(')') {
+                    rest = strip_attributes_and_ws(&rest[close + 1..]);
+                    continue;
+                }
+            }
+            continue;
+        }
+        return false;
+    }
+    true
 }
