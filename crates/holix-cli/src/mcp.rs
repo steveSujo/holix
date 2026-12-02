@@ -90,7 +90,11 @@ pub(crate) fn collect_files_with_options(
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let p = entry.path();
-            if p.file_name().is_some_and(|n| n == "HolixGenerated") {
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "HolixGenerated" || n.starts_with('.'))
+            {
                 continue;
             }
             collect_files_with_options(&p, out, opts)?;
@@ -310,6 +314,44 @@ pub(crate) fn ingest_path_into_snapshot_with_options(
     let mut files = Vec::new();
     collect_files_with_options(target, &mut files, opts).map_err(|e| e.to_string())?;
     files.sort();
+    if target.is_dir() {
+        let present_uris: std::collections::HashSet<String> = files
+            .iter()
+            .filter(|f| !holix_rs::ingest::should_exclude_path(f, opts))
+            .map(|f| normalize_asset_uri(f, workspace_root))
+            .collect();
+        let norm_target = crate::registry::normalize_mount_path(target).ok();
+        let norm_ws = workspace_root.and_then(|r| crate::registry::normalize_mount_path(r).ok());
+        let is_ws_root = norm_target.is_some() && norm_target == norm_ws;
+        let target_prefix = if is_ws_root {
+            norm_target.map(|r| format!("{}/", r.trim_end_matches('/')))
+        } else {
+            let u = normalize_asset_uri(target, workspace_root);
+            Some(format!("{}/", u.trim_end_matches('/')))
+        };
+        let stale_aids: Vec<u64> = snap
+            .assets
+            .iter()
+            .filter_map(|(&aid, (asset, _))| {
+                let uri = asset.uri.as_str();
+                let under_target = if is_ws_root {
+                    let is_abs = uri.starts_with('/')
+                        || (uri.len() >= 3 && uri.as_bytes()[1] == b':' && uri.as_bytes()[2] == b'/');
+                    !is_abs || target_prefix.as_deref().is_some_and(|p| uri.starts_with(p))
+                } else {
+                    target_prefix.as_deref().is_some_and(|p| uri.starts_with(p))
+                };
+                if under_target && !present_uris.contains(uri) {
+                    Some(aid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for aid in stale_aids {
+            snap.drop_asset(aid);
+        }
+    }
     ingest_paths_into_snapshot(snap, &files, workspace_root, opts)
 }
 

@@ -1920,3 +1920,103 @@ fn large_directory_ingest_scales_linearly_without_per_file_restore() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ingest_skips_dot_dirs_and_prunes_deleted_assets_under_target() {
+    let base = std::env::temp_dir().join(format!(".worktrees_m18_002_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let docs = base.join("docs");
+    let vendor = docs.join("vendor");
+    let evap = docs.join(".evaporated");
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::create_dir_all(&evap).unwrap();
+    std::fs::write(docs.join("keep.md"), "# Keep\nVisible doc\n").unwrap();
+    std::fs::write(vendor.join("b.md"), "# VendorB\nUniqueVendorToken\n").unwrap();
+    std::fs::write(evap.join("secret.md"), "# Evap\nHiddenDotDirToken\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let req1 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_ingest",
+            "arguments": { "path": docs.to_string_lossy(), "no_semantic": true }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req1}").unwrap();
+    }
+    let out1 = child.wait_with_output().unwrap();
+    assert!(out1.status.success());
+    let line1 = String::from_utf8(out1.stdout).unwrap();
+    let resp1: Value = serde_json::from_str(line1.lines().next().unwrap()).unwrap();
+    let p1: Value = serde_json::from_str(resp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p1["ingested"], 2, "expected keep.md + b.md only, got: {p1}");
+    assert_eq!(p1["assets"], 2, "expected 2 assets, got: {p1}");
+
+    // Delete docs/vendor/b.md and re-ingest docs.
+    std::fs::remove_file(vendor.join("b.md")).unwrap();
+
+    let mut child2 = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reqs2 = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "holix_ingest",
+                "arguments": { "path": docs.to_string_lossy(), "no_semantic": true }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "holix_discover",
+                "arguments": { "query": "UniqueVendorToken", "max_token_budget": 256 }
+            }
+        }),
+    ];
+    {
+        let stdin = child2.stdin.as_mut().unwrap();
+        for r in &reqs2 {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8(out2.stdout).unwrap();
+    let lines2: Vec<&str> = stdout2.lines().collect();
+    let resp2: Value = serde_json::from_str(lines2[0]).unwrap();
+    let p2: Value = serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p2["assets"], 1, "expected deleted b.md pruned, got: {p2}");
+
+    let resp3: Value = serde_json::from_str(lines2[1]).unwrap();
+    let p3: Value = serde_json::from_str(resp3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        p3["projections"].as_array().unwrap().len(),
+        0,
+        "expected deleted b.md absent from discover, got: {p3}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
