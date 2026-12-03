@@ -1,7 +1,7 @@
 //! Optional `orion-vdb` semantic routing, bit-packed `SemanticId`, and Hybrid RRF.
 
 use std::collections::HashMap;
-#[cfg(feature = "fs-store")]
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::RwLock;
 
@@ -540,6 +540,7 @@ impl M2vEmbedder {
     }
 
     /// Loads an `.m2v` file via zero-copy `mmap` (`m2v::Embedder::open`) with `max_tokens = 256`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(
         path: impl AsRef<Path>,
         embedder_id: impl Into<String>,
