@@ -1,3 +1,9 @@
+//! Formally verified `#![no_std]` kernel invariants for `holix`.
+//!
+//! This crate isolates pure arithmetic, coordinate validation, token-budget
+//! packing, concept-DAG acyclicity, residual patching, and fail-closed hydration
+//! gates so Charon and Aeneas can extract every function to Lean 4 without I/O.
+
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(

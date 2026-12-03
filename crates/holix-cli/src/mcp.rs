@@ -27,6 +27,39 @@ use crate::uri::{
     ResolvedTarget, HolixUri,
 };
 
+fn holix_timing_enabled() -> bool {
+    std::env::var("HOLIX_TIMING").as_deref() == Ok("1")
+}
+
+fn format_candidate_embed_text(uri: &str, label: &str, callees: Option<&str>) -> String {
+    if label.starts_with("outline:") {
+        return label.to_string();
+    }
+    let file_stem = Path::new(uri)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let (head, doc_text) = match label.split_once(" — ") {
+        Some((h, d)) => (h.trim(), Some(d.trim())),
+        None => (label.trim(), None),
+    };
+    let (parent_name, symbol_name) = match head.split_once("::") {
+        Some((p, s)) => (Some(p.trim()), s.trim()),
+        None => (None, head),
+    };
+    let calls: Vec<String> = callees
+        .unwrap_or("")
+        .split_whitespace()
+        .map(ToString::to_string)
+        .collect();
+    let formatted = crate::format_embed_text(file_stem, parent_name, symbol_name, doc_text, &calls);
+    if formatted.is_empty() {
+        label.to_string()
+    } else {
+        formatted
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     #[allow(dead_code)]
@@ -90,7 +123,11 @@ pub(crate) fn collect_files_with_options(
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let p = entry.path();
-            if p.file_name().is_some_and(|n| n == "HolixGenerated") {
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "HolixGenerated" || n.starts_with('.'))
+            {
                 continue;
             }
             collect_files_with_options(&p, out, opts)?;
@@ -128,10 +165,54 @@ pub(crate) fn ingest_single_file_into_snapshot(
     bytes: &[u8],
     mtime_ms: u64,
 ) -> Result<(), String> {
+    let mut next_asset_id = snap
+        .assets
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut next_proj_id = snap
+        .projections
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    ingest_single_file_with_ids(
+        snap,
+        file_path,
+        uri,
+        forced_asset_id,
+        &mut next_asset_id,
+        &mut next_proj_id,
+        bytes,
+        mtime_ms,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_single_file_with_ids(
+    snap: &mut IndexSnapshot,
+    file_path: &Path,
+    uri: String,
+    forced_asset_id: Option<u64>,
+    next_asset_id: &mut u64,
+    next_proj_id: &mut u32,
+    bytes: &[u8],
+    mtime_ms: u64,
+) -> Result<u64, String> {
     let hash = content_hash_64(bytes);
-    let (mut store, _, _, mut next_proj_id) = snap.restore().map_err(|e| format!("{e:?}"))?;
-    let next_asset_id = snap.assets.keys().copied().max().unwrap_or(0).saturating_add(1);
-    let asset_id = forced_asset_id.unwrap_or(next_asset_id);
+    let mut store = holix_rs::store::IndexStore::new();
+    let asset_id = match forced_asset_id {
+        Some(aid) => aid,
+        None => {
+            let aid = *next_asset_id;
+            *next_asset_id = aid.saturating_add(1);
+            aid
+        }
+    };
 
     let is_pdf = file_path
         .extension()
@@ -144,7 +225,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             uri.clone(),
             2,
             bytes,
-            &mut next_proj_id,
+            next_proj_id,
         ) {
             Ok(ids) => ids,
             Err(_) => {
@@ -161,7 +242,8 @@ pub(crate) fn ingest_single_file_into_snapshot(
                         tags: std::collections::BTreeMap::new(),
                     })
                     .map_err(|e| format!("{e:?}"))?;
-                let proj_id = next_proj_id;
+                let proj_id = *next_proj_id;
+                *next_proj_id = proj_id.saturating_add(1);
                 store
                     .insert_projection(FoldedProjection {
                         id: proj_id,
@@ -190,7 +272,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
         .map(|e| e.to_ascii_lowercase())
         .filter(|e| matches!(e.as_str(), "csv" | "xlsx" | "eml" | "lean"))
     {
-        holix_rs::ingest_bytes(
+        let aid = holix_rs::ingest::ingest_bytes_with_ids(
             snap,
             uri,
             None,
@@ -198,9 +280,15 @@ pub(crate) fn ingest_single_file_into_snapshot(
             bytes,
             false,
             std::collections::BTreeMap::new(),
+            Some(asset_id),
+            next_asset_id,
+            next_proj_id,
         )
         .map_err(|e| format!("{e:?}"))?;
-        return Ok(());
+        if let Some((asset, _)) = snap.assets.get_mut(&aid) {
+            asset.mtime_ms = mtime_ms;
+        }
+        return Ok(aid);
     } else if file_path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
@@ -212,7 +300,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             uri.clone(),
             1,
             &text,
-            &mut next_proj_id,
+            next_proj_id,
         )
         .map_err(|e| format!("{e:?}"))?
     } else {
@@ -224,7 +312,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             Modality::Text,
             1,
             &text,
-            &mut next_proj_id,
+            next_proj_id,
         )
         .map_err(|e| format!("{e:?}"))?
     };
@@ -238,7 +326,7 @@ pub(crate) fn ingest_single_file_into_snapshot(
             snap.projections.insert(pid, proj.clone());
         }
     }
-    Ok(())
+    Ok(asset_id)
 }
 
 /// Ingests a file or directory into `snap`, skipping excluded globs and unchanged files.
@@ -259,6 +347,44 @@ pub(crate) fn ingest_path_into_snapshot_with_options(
     let mut files = Vec::new();
     collect_files_with_options(target, &mut files, opts).map_err(|e| e.to_string())?;
     files.sort();
+    if target.is_dir() {
+        let present_uris: std::collections::HashSet<String> = files
+            .iter()
+            .filter(|f| !holix_rs::ingest::should_exclude_path(f, opts))
+            .map(|f| normalize_asset_uri(f, workspace_root))
+            .collect();
+        let norm_target = crate::registry::normalize_mount_path(target).ok();
+        let norm_ws = workspace_root.and_then(|r| crate::registry::normalize_mount_path(r).ok());
+        let is_ws_root = norm_target.is_some() && norm_target == norm_ws;
+        let target_prefix = if is_ws_root {
+            norm_target.map(|r| format!("{}/", r.trim_end_matches('/')))
+        } else {
+            let u = normalize_asset_uri(target, workspace_root);
+            Some(format!("{}/", u.trim_end_matches('/')))
+        };
+        let stale_aids: Vec<u64> = snap
+            .assets
+            .iter()
+            .filter_map(|(&aid, (asset, _))| {
+                let uri = asset.uri.as_str();
+                let under_target = if is_ws_root {
+                    let is_abs = uri.starts_with('/')
+                        || (uri.len() >= 3 && uri.as_bytes()[1] == b':' && uri.as_bytes()[2] == b'/');
+                    !is_abs || target_prefix.as_deref().is_some_and(|p| uri.starts_with(p))
+                } else {
+                    target_prefix.as_deref().is_some_and(|p| uri.starts_with(p))
+                };
+                if under_target && !present_uris.contains(uri) {
+                    Some(aid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for aid in stale_aids {
+            snap.drop_asset(aid);
+        }
+    }
     ingest_paths_into_snapshot(snap, &files, workspace_root, opts)
 }
 
@@ -271,6 +397,25 @@ pub fn ingest_paths_into_snapshot(
 ) -> Result<(usize, usize), String> {
     let mut ingested = 0usize;
     let mut skipped = 0usize;
+    let mut uri_to_id: std::collections::HashMap<String, u64> = snap
+        .assets
+        .values()
+        .map(|(a, _)| (a.uri.clone(), a.asset_id))
+        .collect();
+    let mut next_asset_id = snap
+        .assets
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut next_proj_id = snap
+        .projections
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
 
     for file_path in paths {
         if holix_rs::ingest::should_exclude_path(file_path, opts) {
@@ -283,11 +428,7 @@ pub fn ingest_paths_into_snapshot(
             continue;
         }
         let mtime_ms = crate::sync::file_mtime_ms(file_path);
-        let existing_id = snap
-            .assets
-            .values()
-            .find(|(a, _)| a.uri == uri)
-            .map(|(a, _)| a.asset_id);
+        let existing_id = uri_to_id.get(&uri).copied();
 
         if let Some(aid) = existing_id {
             if let Some((asset, _)) = snap.assets.get(&aid) {
@@ -311,7 +452,19 @@ pub fn ingest_paths_into_snapshot(
             snap.drop_asset(aid);
         }
 
-        ingest_single_file_into_snapshot(snap, file_path, uri, existing_id, &bytes, mtime_ms)?;
+        let assigned_id = ingest_single_file_with_ids(
+            snap,
+            file_path,
+            uri.clone(),
+            existing_id,
+            &mut next_asset_id,
+            &mut next_proj_id,
+            &bytes,
+            mtime_ms,
+        )?;
+        if existing_id.is_none() {
+            uri_to_id.insert(uri, assigned_id);
+        }
         ingested += 1;
     }
 
@@ -358,6 +511,9 @@ pub(crate) struct ServeCache {
     pub(crate) lattice: ConceptLatticeIndex,
     pub(crate) router: Option<holix_rs::semantic::OrionRouter>,
     router_stamp: Option<DbStamp>,
+    embedder: Option<(String, std::sync::Arc<dyn holix_rs::semantic::Embedder>)>,
+    pinned_dim: Option<usize>,
+    warned_missing: bool,
 }
 
 fn db_stamp(db_path: &Path) -> DbStamp {
@@ -372,8 +528,15 @@ impl ServeCache {
         if self.loaded && self.stamp.as_ref() == Some(&current) {
             return Ok(());
         }
+        let t0 = std::time::Instant::now();
         let snap = load_or_default(db_path)?;
         let (store, lattice, _, _) = snap.restore().map_err(|e| format!("{e:?}"))?;
+        if holix_timing_enabled() {
+            eprintln!(
+                "[holix-timing] open_sqlite_ms={:.2}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         self.snap = snap;
         self.store = store;
         self.lattice = lattice;
@@ -407,8 +570,50 @@ impl ServeCache {
         if self.router.is_some() && self.router_stamp.as_ref() == Some(&current) {
             return;
         }
+        let t0 = std::time::Instant::now();
         self.router = holix_rs::semantic::OrionRouter::open(&vdb_path).ok();
+        if let Some(ref router) = self.router {
+            if let Ok(Some(mean)) = holix_rs::persist::load_corpus_mean(db_path) {
+                router.set_depth0_metadata(Vec::new(), Some(mean));
+            }
+        }
+        if holix_timing_enabled() {
+            eprintln!(
+                "[holix-timing] open_router_ms={:.2}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         self.router_stamp = self.router.as_ref().map(|_| current);
+    }
+
+    pub(crate) fn resolve_embedder(
+        &mut self,
+        db_path: &Path,
+    ) -> (std::sync::Arc<dyn holix_rs::semantic::Embedder>, usize) {
+        let pinned = crate::model_cfg::read_pinned_manifest(db_path);
+        let pinned_id = pinned
+            .as_ref()
+            .map(|m| m.embedder_id.clone())
+            .unwrap_or_else(|| "feature_hash:64".to_string());
+        let router_dim = pinned.as_ref().map(|m| m.embedder_dim).unwrap_or(64);
+        if let Some((cached_id, cached)) = &self.embedder {
+            if cached_id == &pinned_id {
+                return (
+                    std::sync::Arc::clone(cached),
+                    self.pinned_dim.unwrap_or(router_dim),
+                );
+            }
+        }
+        let (embedder, warning) = crate::model_cfg::load_embedder_offline(&pinned_id);
+        if let Some(w) = warning {
+            if !self.warned_missing {
+                eprintln!("{w}");
+                self.warned_missing = true;
+            }
+        }
+        self.pinned_dim = Some(router_dim);
+        self.embedder = Some((pinned_id, std::sync::Arc::clone(&embedder)));
+        (embedder, router_dim)
     }
 }
 
@@ -575,23 +780,23 @@ fn coord_to_json(coord: Coordinate) -> Value {
     }
 }
 
-fn projection_item_json(
-    repo: &RepoRuntime,
+fn projection_item_json_from_store(
+    alias: &str,
+    root: &Path,
+    store: &IndexStore,
     p: &FoldedProjection,
     extra_unfolded: Option<Option<u32>>,
 ) -> Value {
-    let uri = repo
-        .cache
-        .store
+    let uri = store
         .asset(p.asset_id)
         .map(|a| a.uri.as_str())
         .unwrap_or("");
-    let rel_uri = repo_relative_uri(&repo.root, uri);
-    let ref_uri = format_projection_ref(&repo.alias, &rel_uri, p.coord);
+    let rel_uri = repo_relative_uri(root, uri);
+    let ref_uri = format_projection_ref(alias, &rel_uri, p.coord);
     let mut obj = json!({
         "proj_id": p.id,
         "asset_id": p.asset_id,
-        "repo": repo.alias,
+        "repo": alias,
         "ref": ref_uri,
         "uri": uri,
         "coord": coord_to_json(p.coord),
@@ -606,6 +811,14 @@ fn projection_item_json(
     obj
 }
 
+fn projection_item_json(
+    repo: &RepoRuntime,
+    p: &FoldedProjection,
+    extra_unfolded: Option<Option<u32>>,
+) -> Value {
+    projection_item_json_from_store(&repo.alias, &repo.root, &repo.cache.store, p, extra_unfolded)
+}
+
 fn resolve_asset_file_path(repo: &RepoRuntime, asset_uri: &str) -> PathBuf {
     let p = Path::new(asset_uri);
     if p.is_absolute() {
@@ -617,6 +830,76 @@ fn resolve_asset_file_path(repo: &RepoRuntime, asset_uri: &str) -> PathBuf {
     } else {
         p.to_path_buf()
     }
+}
+
+fn hydrate_coord_from_asset(
+    repo_root: &Path,
+    asset: &holix_rs::store::AssetRecord,
+    expected_hash: Option<u64>,
+    coord: Coordinate,
+    discovery_mode: bool,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if !holix_core_verified::retrieval::allow_raw_hydration(discovery_mode) {
+        return Err(format!("{:?}", HydrateError::DiscoveryModeBlocked));
+    }
+    let file_path = {
+        let p = Path::new(&asset.uri);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let joined = repo_root.join(p);
+            if joined.exists() {
+                joined
+            } else {
+                p.to_path_buf()
+            }
+        }
+    };
+    let mut file =
+        File::open(&file_path).map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    let actual_len = file
+        .metadata()
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?
+        .len();
+    if actual_len != asset.payload_len {
+        return Err(format!("{:?}", HydrateError::StaleFileLength));
+    }
+    if let Some(expected_hash) = expected_hash {
+        let mut hasher = StreamingHash64::default();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if hasher.finish() != expected_hash {
+            return Err(format!("{:?}", HydrateError::StaleContentHash));
+        }
+    }
+    if let Coordinate::PdfRegion { page, .. } = coord {
+        let page_bytes = holix_rs::ingest::extract_pdf_page_text(&file_path, page)
+            .map_err(|e| format!("{e:?}"))?;
+        if page_bytes.len() as u64 > max_bytes {
+            return Err(format!("{:?}", HydrateError::SpanExceedsMaxBytes));
+        }
+        return Ok(page_bytes);
+    }
+    let (offset, len) = hydrate_span_bounds(coord, asset.payload_len, discovery_mode, max_bytes)
+        .map_err(|e| format!("{e:?}"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    let cap =
+        usize::try_from(len).map_err(|_| format!("{:?}", HydrateError::SpanExceedsMaxBytes))?;
+    let mut out = Vec::with_capacity(cap);
+    file.take(len)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    Ok(out)
 }
 
 fn hydrate_from_repo(
@@ -638,50 +921,15 @@ fn hydrate_from_repo(
         .store
         .asset(proj.asset_id)
         .ok_or_else(|| format!("{:?}", HydrateError::UnknownAsset))?;
-    let file_path = resolve_asset_file_path(repo, &asset.uri);
-    let mut file = File::open(&file_path).map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-    let actual_len = file
-        .metadata()
-        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?
-        .len();
-    if actual_len != asset.payload_len {
-        return Err(format!("{:?}", HydrateError::StaleFileLength));
-    }
-    if let Some(expected_hash) = repo.cache.snap.assets.get(&proj.asset_id).map(|(_, h)| *h) {
-        let mut hasher = StreamingHash64::default();
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        if hasher.finish() != expected_hash {
-            return Err(format!("{:?}", HydrateError::StaleContentHash));
-        }
-    }
-    if let Coordinate::PdfRegion { page, .. } = proj.coord {
-        let page_bytes = holix_rs::ingest::extract_pdf_page_text(&file_path, page)
-            .map_err(|e| format!("{e:?}"))?;
-        if page_bytes.len() as u64 > max_bytes {
-            return Err(format!("{:?}", HydrateError::SpanExceedsMaxBytes));
-        }
-        return Ok(page_bytes);
-    }
-    let (offset, len) =
-        hydrate_span_bounds(proj.coord, asset.payload_len, discovery_mode, max_bytes)
-            .map_err(|e| format!("{e:?}"))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-    let cap = usize::try_from(len).map_err(|_| format!("{:?}", HydrateError::SpanExceedsMaxBytes))?;
-    let mut out = Vec::with_capacity(cap);
-    file.take(len)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-    Ok(out)
+    let expected_hash = repo.cache.snap.assets.get(&proj.asset_id).map(|(_, h)| *h);
+    hydrate_coord_from_asset(
+        &repo.root,
+        asset,
+        expected_hash,
+        proj.coord,
+        discovery_mode,
+        max_bytes,
+    )
 }
 
 struct TargetSelection {
@@ -746,8 +994,9 @@ fn repo_mut<'a>(fed: &'a mut FederatedCache, alias: &str) -> Result<&'a mut Repo
     }
 }
 
-fn collect_concepts_and_blackboard(
-    repo: &RepoRuntime,
+fn collect_concepts_and_blackboard_from_snap(
+    alias: &str,
+    snap: &IndexSnapshot,
     query: Option<&str>,
     asset_id: Option<u64>,
     concepts_out: &mut Vec<Value>,
@@ -755,7 +1004,7 @@ fn collect_concepts_and_blackboard(
 ) {
     const MAX_NOTES: usize = 5;
     let q_lower = query.map(str::to_ascii_lowercase);
-    for (node, gist) in repo.cache.snap.concept_nodes.values() {
+    for (node, gist) in snap.concept_nodes.values() {
         if concepts_out.len() >= MAX_NOTES {
             break;
         }
@@ -772,12 +1021,12 @@ fn collect_concepts_and_blackboard(
                 "rank": node.rank,
                 "label": node.label,
                 "gist": truncate_summary(gist, 120),
-                "repo": repo.alias,
-                "ref": format_concept_ref(&repo.alias, &node.label),
+                "repo": alias,
+                "ref": format_concept_ref(alias, &node.label),
             }));
         }
     }
-    for entry in &repo.cache.snap.blackboard {
+    for entry in &snap.blackboard {
         if blackboard_out.len() >= MAX_NOTES {
             break;
         }
@@ -798,10 +1047,27 @@ fn collect_concepts_and_blackboard(
                 "author": entry.author,
                 "summary": truncate_summary(&entry.summary, 120),
                 "asset_id": entry.asset_id,
-                "repo": repo.alias,
+                "repo": alias,
             }));
         }
     }
+}
+
+fn collect_concepts_and_blackboard(
+    repo: &RepoRuntime,
+    query: Option<&str>,
+    asset_id: Option<u64>,
+    concepts_out: &mut Vec<Value>,
+    blackboard_out: &mut Vec<Value>,
+) {
+    collect_concepts_and_blackboard_from_snap(
+        &repo.alias,
+        &repo.cache.snap,
+        query,
+        asset_id,
+        concepts_out,
+        blackboard_out,
+    );
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -954,39 +1220,66 @@ pub(crate) fn handle_federated_tool_call(
             let mut active_aliases = Vec::with_capacity(aliases.len());
             for alias in aliases {
                 let repo = repo_mut(fed, &alias)?;
-                if let Err(err) = repo.ensure_loaded() {
-                    if !strict && !repo.db_path.exists() {
+                if sel.parsed_ref.is_some() {
+                    if let Err(err) = repo.ensure_loaded() {
+                        if !strict && !repo.db_path.exists() {
+                            skipped_mounts.push(alias);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if repo.alias == "local" {
+                        let db_path = repo.db_path.clone();
+                        crate::sync::sync_dirty_assets(
+                            &mut repo.cache,
+                            &db_path,
+                            Duration::from_millis(500),
+                        )?;
+                    }
+                } else if !repo.db_path.exists() {
+                    if !strict {
                         skipped_mounts.push(alias);
                         continue;
                     }
-                    return Err(err);
-                }
-                if repo.alias == "local" {
-                    let db_path = repo.db_path.clone();
-                    crate::sync::sync_dirty_assets(
-                        &mut repo.cache,
-                        &db_path,
-                        Duration::from_millis(500),
-                    )?;
+                    return Err(format!("index db not found: {}", repo.db_path.display()));
                 }
                 active_aliases.push(alias);
             }
 
-            let any_lexical_hit = query
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some_and(|q_str| {
-                    active_aliases.iter().any(|alias| {
-                        let r = if alias == "local" {
-                            Some(&fed.local)
-                        } else {
-                            fed.mounts.get(alias)
-                        };
-                        r.is_some_and(|repo| !repo.cache.store.candidates_matching(1, Some(q_str)).is_empty())
-                    })
-                });
+            let fts_ids_by_alias: std::collections::HashMap<String, Vec<u32>> = if asset_id.is_none()
+                && sel.parsed_ref.is_none()
+            {
+                if let Some(q_str) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                    active_aliases
+                        .iter()
+                        .filter_map(|alias| {
+                            let r = if alias == "local" {
+                                Some(&fed.local)
+                            } else {
+                                fed.mounts.get(alias)
+                            }?;
+                            let hits = holix_rs::persist::search_fts(
+                                &r.db_path,
+                                q_str,
+                                None,
+                                &required_tags,
+                                64,
+                            )
+                            .ok()?;
+                            let ids: Vec<u32> = hits.into_iter().map(|h| h.proj_id).collect();
+                            Some((alias.clone(), ids))
+                        })
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                }
+            } else {
+                std::collections::HashMap::new()
+            };
+            let any_lexical_hit = fts_ids_by_alias.values().any(|ids| !ids.is_empty());
 
             for alias in active_aliases {
+                let fts_ids_for_alias = fts_ids_by_alias.get(&alias).cloned();
                 let repo = repo_mut(fed, &alias)?;
 
                 let mut effective_asset_id = asset_id;
@@ -1022,6 +1315,8 @@ pub(crate) fn handle_federated_tool_call(
                 }
                 let effective_query = concept_query.as_deref().or(query);
 
+                let use_direct_sqlite = sel.parsed_ref.is_none();
+                let mut direct_snap_opt: Option<IndexSnapshot> = None;
                 let remaining = budget.saturating_sub(total_tokens);
                 if remaining > 0 {
                     let query_core = RetrievalQueryCore {
@@ -1035,28 +1330,316 @@ pub(crate) fn handle_federated_tool_call(
                         discovery_mode: true,
                     };
                     let db_path = repo.db_path.clone();
-                    let bundle = if let Some(q_str) =
-                        effective_query.map(str::trim).filter(|s| !s.is_empty())
-                    {
-                        let local_lexical = !repo.cache.store.candidates_matching(1, Some(q_str)).is_empty();
-                        if !any_lexical_hit || local_lexical {
-                            repo.cache.refresh_router(&db_path);
-                            if let Some(router) = repo.cache.router.as_ref() {
-                                holix_rs::blackboard::retrieve_context_hybrid(
-                                    &repo.cache.store,
-                                    router,
-                                    &holix_rs::semantic::FeatureHashEmbedder,
+                    let mut direct_store_opt: Option<IndexStore> = None;
+
+                    let bundle = if use_direct_sqlite {
+                        use holix_rs::semantic::{SemanticKind, VectorRouter};
+                        let q_opt = effective_query.map(str::trim).filter(|s| !s.is_empty());
+                        let lex_ids: Vec<u32> = if let Some(ids) = fts_ids_for_alias {
+                            ids
+                        } else if let Some(q_str) = q_opt {
+                            holix_rs::persist::search_fts(
+                                &db_path,
+                                q_str,
+                                None,
+                                &required_tags,
+                                64,
+                            )
+                            .ok()
+                            .map(|hits| hits.into_iter().map(|h| h.proj_id).collect())
+                            .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let mut candidate_ids = lex_ids.clone();
+                        let mut active_router_embedder: Option<(
+                            std::sync::Arc<dyn holix_rs::semantic::Embedder>,
+                            usize,
+                        )> = None;
+                        let mut resolved_depth0_vec_hits: Option<Vec<(u32, f32)>> = None;
+                        let mut lex_rerank_only = false;
+                        let mut raw_q_vec: Option<Vec<f32>> = None;
+                        if let Some(q_str) = q_opt {
+                            if !any_lexical_hit || !lex_ids.is_empty() {
+                                repo.cache.refresh_router(&db_path);
+                                let (embedder, router_dim) = repo.cache.resolve_embedder(&db_path);
+                                if let Some(router) = repo
+                                    .cache
+                                    .router
+                                    .as_ref()
+                                    .filter(|_| embedder.dim() == router_dim)
+                                {
+                                    if !lex_ids.is_empty() {
+                                        // FTS5 already matched: skip Depth 0 unfold and re-rank lex_ids (<= 64) only.
+                                        raw_q_vec = embedder.embed(q_str).ok();
+                                        lex_rerank_only = true;
+                                    } else if let Ok(q_vec) = embedder.embed(q_str) {
+                                        let q_search = router
+                                            .center_query_vec(&q_vec)
+                                            .unwrap_or_else(|_| q_vec.clone());
+                                        raw_q_vec = Some(q_vec);
+                                        if let Ok(sem_hits) = router.search_kinds(
+                                            &q_search,
+                                            16,
+                                            &[SemanticKind::Fold],
+                                        ) {
+                                            let raw_cids: Vec<u64> =
+                                                sem_hits.iter().map(|(sid, _)| sid.local_id()).collect();
+                                            let clusters = holix_rs::persist::load_depth0_clusters_for_ids(
+                                                &db_path,
+                                                &raw_cids,
+                                            )
+                                            .unwrap_or_default();
+                                            if !clusters.is_empty() {
+                                                // Two-stage fallback: <= 16 clusters x 32/cluster = <= 512 candidates.
+                                                let d1_pids = holix_rs::persist::load_depth1_proj_ids_for_clusters(
+                                                    &db_path,
+                                                    &clusters,
+                                                    32,
+                                                )
+                                                .unwrap_or_default();
+                                                let cands = holix_rs::persist::load_rerank_candidates_sqlite(
+                                                    &db_path,
+                                                    &d1_pids,
+                                                )
+                                                .unwrap_or_default();
+                                                if !cands.is_empty() {
+                                                    let rerank_items: Vec<(u32, String)> = cands
+                                                        .iter()
+                                                        .map(|c| {
+                                                            let txt = format_candidate_embed_text(
+                                                                &c.uri,
+                                                                &c.label,
+                                                                c.callees.as_deref(),
+                                                            );
+                                                            (c.proj_id, txt)
+                                                        })
+                                                        .collect();
+                                                    let dim = embedder.dim();
+                                                    let texts: Vec<&str> = rerank_items
+                                                        .iter()
+                                                        .map(|(_, t)| t.as_str())
+                                                        .collect();
+                                                    let mut flat = vec![0.0f32; texts.len() * dim];
+                                                    if let (Some(qv), Ok(())) = (
+                                                        raw_q_vec.as_ref(),
+                                                        embedder.embed_batch_into(&texts, &mut flat),
+                                                    ) {
+                                                        let mut scored: Vec<(u32, f32)> = rerank_items
+                                                            .iter()
+                                                            .enumerate()
+                                                            .map(|(i, &(pid, _))| {
+                                                                let slice = &flat[i * dim..(i + 1) * dim];
+                                                                let dot: f32 = qv
+                                                                    .iter()
+                                                                    .zip(slice.iter())
+                                                                    .map(|(a, b)| a * b)
+                                                                    .sum();
+                                                                let dist = (2.0 * (1.0 - dot)).max(0.0).sqrt();
+                                                                (pid, dist)
+                                                            })
+                                                            .collect();
+                                                        scored.sort_by(|a, b| {
+                                                            a.1.total_cmp(&b.1)
+                                                                .then_with(|| a.0.cmp(&b.0))
+                                                        });
+                                                        scored.truncate(64);
+                                                        let mut seen_cand: std::collections::HashSet<u32> =
+                                                            candidate_ids.iter().copied().collect();
+                                                        for &(pid, _) in &scored {
+                                                            if seen_cand.insert(pid) {
+                                                                candidate_ids.push(pid);
+                                                            }
+                                                        }
+                                                        resolved_depth0_vec_hits = Some(scored);
+                                                    }
+                                                }
+                                            } else {
+                                                let mut seen_cand: std::collections::HashSet<u32> =
+                                                    candidate_ids.iter().copied().collect();
+                                                for (sid, _) in sem_hits {
+                                                    if let Ok(pid) = u32::try_from(sid.local_id()) {
+                                                        if seen_cand.insert(pid) {
+                                                            candidate_ids.push(pid);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    active_router_embedder = Some((embedder, router_dim));
+                                }
+                            }
+                        }
+
+                        let partial_snap = if q_opt.is_some() && candidate_ids.is_empty() {
+                            IndexSnapshot::default()
+                        } else {
+                            holix_rs::persist::load_partial_snapshot_for_discover(
+                                &db_path,
+                                &candidate_ids,
+                                effective_asset_id,
+                                64,
+                            )
+                            .map_err(|e| format!("{e:?}"))?
+                        };
+                        if lex_rerank_only {
+                            if let (Some((embedder, _)), Some(qv)) =
+                                (active_router_embedder.as_ref(), raw_q_vec.as_ref())
+                            {
+                                let mut rerank_items: Vec<(u32, String)> = Vec::new();
+                                for &pid in &lex_ids {
+                                    if let Some(proj) = partial_snap.projections.get(&pid) {
+                                        rerank_items.push((
+                                            pid,
+                                            crate::build_embed_text(&partial_snap, proj),
+                                        ));
+                                    }
+                                }
+                                if !rerank_items.is_empty() {
+                                    let dim = embedder.dim();
+                                    let texts: Vec<&str> =
+                                        rerank_items.iter().map(|(_, t)| t.as_str()).collect();
+                                    let mut flat = vec![0.0f32; texts.len() * dim];
+                                    if embedder.embed_batch_into(&texts, &mut flat).is_ok() {
+                                        let mut scored: Vec<(u32, f32)> = rerank_items
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, &(pid, _))| {
+                                                let slice = &flat[i * dim..(i + 1) * dim];
+                                                let dot: f32 = qv
+                                                    .iter()
+                                                    .zip(slice.iter())
+                                                    .map(|(a, b)| a * b)
+                                                    .sum();
+                                                let dist = (2.0 * (1.0 - dot)).max(0.0).sqrt();
+                                                (pid, dist)
+                                            })
+                                            .collect();
+                                        scored.sort_by(|a, b| {
+                                            a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+                                        });
+                                        resolved_depth0_vec_hits = Some(scored);
+                                    }
+                                }
+                            }
+                        }
+                        let (partial_store, _, _, _) =
+                            partial_snap.restore().map_err(|e| format!("{e:?}"))?;
+                        let bundle = if let Some(q_str) = q_opt {
+                            if !any_lexical_hit || !lex_ids.is_empty() {
+                                if let Some(ref vec_hits) = resolved_depth0_vec_hits {
+                                    holix_rs::blackboard::retrieve_context_hybrid_with_resolved_vec(
+                                        &partial_store,
+                                        query_core,
+                                        64,
+                                        &lex_ids,
+                                        vec_hits,
+                                        &required_tags,
+                                    )
+                                } else if let (Some((embedder, _)), Some(router)) =
+                                    (active_router_embedder.as_ref(), repo.cache.router.as_ref())
+                                {
+                                    holix_rs::blackboard::retrieve_context_hybrid_with_lexical(
+                                        &partial_store,
+                                        router,
+                                        embedder.as_ref(),
+                                        query_core,
+                                        64,
+                                        q_str,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                } else {
+                                    holix_rs::blackboard::retrieve_context_from_ids(
+                                        &partial_store,
+                                        query_core,
+                                        64,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                }
+                            } else {
+                                holix_rs::blackboard::retrieve_context_from_ids(
+                                    &partial_store,
                                     query_core,
                                     64,
-                                    q_str,
+                                    &lex_ids,
                                     &required_tags,
                                 )
+                            }
+                        } else {
+                            holix_rs::blackboard::retrieve_context_with_tags(
+                                &partial_store,
+                                query_core,
+                                64,
+                                effective_query,
+                                &required_tags,
+                            )
+                        };
+                        direct_snap_opt = Some(partial_snap);
+                        direct_store_opt = Some(partial_store);
+                        bundle
+                    } else if effective_asset_id.is_some() {
+                        holix_rs::blackboard::retrieve_context_with_tags(
+                            &repo.cache.store,
+                            query_core,
+                            64,
+                            effective_query,
+                            &required_tags,
+                        )
+                    } else if let Some(q_str) =
+                        effective_query.map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let fts_ids = match fts_ids_for_alias {
+                            Some(ids) => Some(ids),
+                            None => holix_rs::persist::search_fts(
+                                &db_path,
+                                q_str,
+                                None,
+                                &required_tags,
+                                64,
+                            )
+                            .ok()
+                            .map(|hits| hits.into_iter().map(|h| h.proj_id).collect()),
+                        };
+                        if let Some(lex_ids) = fts_ids {
+                            let local_lexical = !lex_ids.is_empty();
+                            if !any_lexical_hit || local_lexical {
+                                repo.cache.refresh_router(&db_path);
+                                let (embedder, router_dim) = repo.cache.resolve_embedder(&db_path);
+                                if let Some(router) = repo
+                                    .cache
+                                    .router
+                                    .as_ref()
+                                    .filter(|_| embedder.dim() == router_dim)
+                                {
+                                    holix_rs::blackboard::retrieve_context_hybrid_with_lexical(
+                                        &repo.cache.store,
+                                        router,
+                                        embedder.as_ref(),
+                                        query_core,
+                                        64,
+                                        q_str,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                } else {
+                                    holix_rs::blackboard::retrieve_context_from_ids(
+                                        &repo.cache.store,
+                                        query_core,
+                                        64,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                }
                             } else {
-                                holix_rs::blackboard::retrieve_context_with_tags(
+                                holix_rs::blackboard::retrieve_context_from_ids(
                                     &repo.cache.store,
                                     query_core,
                                     64,
-                                    effective_query,
+                                    &lex_ids,
                                     &required_tags,
                                 )
                             }
@@ -1079,11 +1662,19 @@ pub(crate) fn handle_federated_tool_call(
                         )
                     }
                     .ok_or_else(|| "budget packing failed".to_string())?;
+                    let active_snap = direct_snap_opt.as_ref().unwrap_or(&repo.cache.snap);
+                    let active_store = direct_store_opt.as_ref().unwrap_or(&repo.cache.store);
                     total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
                     let mut seen_ann = std::collections::BTreeSet::new();
                     for p in &bundle.projections {
-                        items.push(projection_item_json(repo, p, None));
-                        if let Some((asset, _)) = repo.cache.snap.assets.get(&p.asset_id) {
+                        items.push(projection_item_json_from_store(
+                            &repo.alias,
+                            &repo.root,
+                            active_store,
+                            p,
+                            None,
+                        ));
+                        if let Some((asset, _)) = active_snap.assets.get(&p.asset_id) {
                             if let Ok(anns) = holix_rs::persist::annotations_for_asset_uri(
                                 &repo.db_path,
                                 &asset.uri,
@@ -1125,14 +1716,31 @@ pub(crate) fn handle_federated_tool_call(
                         }
                     }
                 }
-                intersections.extend(repo.cache.lattice.find_cross_document_intersections(&repo.cache.store));
-                collect_concepts_and_blackboard(
-                    repo,
-                    effective_query,
-                    effective_asset_id,
-                    &mut concepts,
-                    &mut blackboard,
-                );
+                if !use_direct_sqlite && !repo.cache.snap.edges.is_empty() {
+                    intersections.extend(
+                        repo.cache
+                            .lattice
+                            .find_cross_document_intersections(&repo.cache.store),
+                    );
+                }
+                if let Some(ref psnap) = direct_snap_opt {
+                    collect_concepts_and_blackboard_from_snap(
+                        &repo.alias,
+                        psnap,
+                        effective_query,
+                        effective_asset_id,
+                        &mut concepts,
+                        &mut blackboard,
+                    );
+                } else {
+                    collect_concepts_and_blackboard(
+                        repo,
+                        effective_query,
+                        effective_asset_id,
+                        &mut concepts,
+                        &mut blackboard,
+                    );
+                }
             }
 
             let mut out = json!({
@@ -1303,6 +1911,94 @@ pub(crate) fn handle_federated_tool_call(
 
             if let Some(uri) = &sel.parsed_ref {
                 let repo = repo_mut(fed, &uri.repo)?;
+                if !repo.cache.loaded {
+                    if let crate::uri::UriTarget::AssetPath { rel_path, anchor } = &uri.target {
+                        let byte_span_opt = match anchor {
+                            Some(crate::uri::Anchor::ByteSpan { start, end }) => {
+                                Some((*start, *end))
+                            }
+                            _ => None,
+                        };
+                        if let Ok(Some(partial_snap)) =
+                            holix_rs::persist::load_asset_for_hydrate_sqlite(
+                                &repo.db_path,
+                                rel_path,
+                                byte_span_opt.is_none(),
+                            )
+                        {
+                            if let Some((&_aid, (asset, expected_hash))) =
+                                partial_snap.assets.iter().next()
+                            {
+                                let is_dirty = if repo.alias == "local"
+                                    && !asset.immutable
+                                    && asset.locator.is_none()
+                                {
+                                    let file_path = resolve_asset_file_path(repo, &asset.uri);
+                                    let disk_mtime = crate::sync::file_mtime_ms(&file_path);
+                                    let disk_len = std::fs::metadata(&file_path)
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    disk_mtime != asset.mtime_ms || disk_len != asset.payload_len
+                                } else {
+                                    false
+                                };
+                                if !is_dirty {
+                                    if let Some((start, end)) = byte_span_opt {
+                                        let coord = Coordinate::TextRange {
+                                            start_char: start,
+                                            end_char: end.min(asset.payload_len),
+                                        };
+                                        let bytes = hydrate_coord_from_asset(
+                                            &repo.root,
+                                            asset,
+                                            Some(*expected_hash),
+                                            coord,
+                                            discovery_mode,
+                                            max_bytes,
+                                        )?;
+                                        return Ok(json!({
+                                            "proj_id": 0,
+                                            "repo": repo.alias,
+                                            "ref": uri.to_string(),
+                                            "reindexed": false,
+                                            "stale_anchor": false,
+                                            "byte_len": bytes.len(),
+                                            "text": String::from_utf8_lossy(&bytes),
+                                        }));
+                                    }
+                                    let (partial_store, _, _, _) =
+                                        partial_snap.restore().map_err(|e| format!("{e:?}"))?;
+                                    if let Ok(ResolvedTarget::Projection {
+                                        proj_id,
+                                        stale_anchor,
+                                        ..
+                                    }) = resolve_uri(uri, &partial_store, &partial_snap, None)
+                                    {
+                                        if let Some(proj) = partial_store.projection(proj_id) {
+                                            let bytes = hydrate_coord_from_asset(
+                                                &repo.root,
+                                                asset,
+                                                Some(*expected_hash),
+                                                proj.coord,
+                                                discovery_mode,
+                                                max_bytes,
+                                            )?;
+                                            return Ok(json!({
+                                                "proj_id": proj_id,
+                                                "repo": repo.alias,
+                                                "ref": uri.to_string(),
+                                                "reindexed": false,
+                                                "stale_anchor": stale_anchor,
+                                                "byte_len": bytes.len(),
+                                                "text": String::from_utf8_lossy(&bytes),
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 repo.ensure_loaded()?;
                 let resolved = resolve_uri(uri, &repo.cache.store, &repo.cache.snap, None)?;
                 let (mut proj_id, asset_id, mut stale_anchor) = match resolved {
@@ -1451,18 +2147,21 @@ pub(crate) fn handle_federated_tool_call(
                 )
                 .map_err(|e| format!("{e:?}"))?;
                 annotation_id_out = Some(aid);
-                if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
-                    db_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join("router.vdb"),
-                ) {
-                    use holix_rs::semantic::{Embedder, FeatureHashEmbedder, SemanticId, SemanticKind, VectorRouter};
-                    if let Ok(vec) = FeatureHashEmbedder.embed(&format!("{tref} {summary}")) {
-                        let _ = router.upsert(
-                            SemanticId::new(SemanticKind::Annotation, aid as u64),
-                            &vec,
-                        );
+                let (embedder, router_dim) = cache.resolve_embedder(&db_path);
+                if embedder.dim() == router_dim {
+                    if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
+                        db_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("router.vdb"),
+                    ) {
+                        use holix_rs::semantic::{SemanticId, SemanticKind, VectorRouter};
+                        if let Ok(vec) = embedder.embed(&format!("{tref} {summary}")) {
+                            let _ = router.upsert(
+                                SemanticId::new(SemanticKind::Annotation, aid as u64),
+                                &vec,
+                            );
+                        }
                     }
                 }
                 cache.loaded = false;
@@ -1550,20 +2249,34 @@ pub(crate) fn handle_federated_tool_call(
 
             for alias in aliases {
                 let repo = repo_mut(fed, &alias)?;
-                if let Err(err) = repo.ensure_loaded() {
-                    if !strict && !repo.db_path.exists() {
+                let mut direct_concepts_snap: Option<IndexSnapshot> = None;
+                if sel.parsed_ref.is_some() || asset_id.is_some() {
+                    if let Err(err) = repo.ensure_loaded() {
+                        if !strict && !repo.db_path.exists() {
+                            skipped_mounts.push(alias);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if repo.alias == "local" {
+                        let db_path = repo.db_path.clone();
+                        crate::sync::sync_dirty_assets(
+                            &mut repo.cache,
+                            &db_path,
+                            Duration::from_millis(500),
+                        )?;
+                    }
+                } else if !repo.db_path.exists() {
+                    if !strict {
                         skipped_mounts.push(alias);
                         continue;
                     }
-                    return Err(err);
-                }
-                if repo.alias == "local" {
-                    let db_path = repo.db_path.clone();
-                    crate::sync::sync_dirty_assets(
-                        &mut repo.cache,
-                        &db_path,
-                        Duration::from_millis(500),
-                    )?;
+                    return Err(format!("index db not found: {}", repo.db_path.display()));
+                } else {
+                    direct_concepts_snap = Some(
+                        holix_rs::persist::load_concepts_snapshot_sqlite(&repo.db_path)
+                            .map_err(|e| format!("{e:?}"))?,
+                    );
                 }
 
                 let mut effective_concept_id = concept_node_id;
@@ -1579,10 +2292,28 @@ pub(crate) fn handle_federated_tool_call(
                     }
                 }
 
-                total_concepts += repo.cache.snap.concept_nodes.len();
-                total_blackboard += repo.cache.snap.blackboard.len();
+                let active_snap = direct_concepts_snap.as_ref().unwrap_or(&repo.cache.snap);
+                total_concepts += active_snap.concept_nodes.len();
+                total_blackboard += active_snap.blackboard.len();
 
-                for (node, gist) in repo.cache.snap.concept_nodes.values() {
+                let mut edges_by_dst: std::collections::HashMap<
+                    u32,
+                    Vec<&(NodeRefCore, u32, holix_core_verified::lattice::EdgeRole)>,
+                > = std::collections::HashMap::new();
+                for edge in &active_snap.edges {
+                    edges_by_dst.entry(edge.1).or_default().push(edge);
+                }
+                let mut bb_by_concept: std::collections::HashMap<
+                    u32,
+                    Vec<&holix_rs::blackboard::BlackboardEntry>,
+                > = std::collections::HashMap::new();
+                for entry in &active_snap.blackboard {
+                    if let Some(cid) = entry.concept_node_id {
+                        bb_by_concept.entry(cid).or_default().push(entry);
+                    }
+                }
+
+                for (node, gist) in active_snap.concept_nodes.values() {
                     if concepts_out.len() >= limit {
                         break;
                     }
@@ -1592,56 +2323,75 @@ pub(crate) fn handle_federated_tool_call(
                         }
                     }
 
-                    let mut upward_edges = Vec::new();
-                    let mut evidence_set = std::collections::BTreeSet::new();
-                    for (src, dst_id, role) in &repo.cache.snap.edges {
-                        if *dst_id != node.node_id {
+                    let concept_bb = bb_by_concept.get(&node.node_id);
+                    if let Some(q) = &q_lower {
+                        let label_or_gist = node.label.to_ascii_lowercase().contains(q)
+                            || gist.to_ascii_lowercase().contains(q);
+                        let note_matches = !label_or_gist
+                            && concept_bb.is_some_and(|entries| {
+                                entries.iter().any(|e| {
+                                    if let Some(aid) = effective_asset_id {
+                                        if e.asset_id != Some(aid) {
+                                            return false;
+                                        }
+                                    }
+                                    e.summary.to_ascii_lowercase().contains(q)
+                                        || e.author.to_ascii_lowercase().contains(q)
+                                })
+                            });
+                        if !label_or_gist && !note_matches {
                             continue;
                         }
-                        let edge_json = match *src {
-                            NodeRefCore::Projection {
-                                proj_id,
-                                is_only_opaque,
-                            } => {
-                                evidence_set.insert(proj_id);
-                                json!({
-                                    "source_type": "projection",
-                                    "source_id": proj_id,
-                                    "is_only_opaque": is_only_opaque,
+                    }
+
+                    let mut upward_edges = Vec::new();
+                    let mut evidence_set = std::collections::BTreeSet::new();
+                    if let Some(edges) = edges_by_dst.get(&node.node_id) {
+                        for (src, dst_id, role) in edges {
+                            let edge_json = match *src {
+                                NodeRefCore::Projection {
+                                    proj_id,
+                                    is_only_opaque,
+                                } => {
+                                    evidence_set.insert(proj_id);
+                                    json!({
+                                        "source_type": "projection",
+                                        "source_id": proj_id,
+                                        "is_only_opaque": is_only_opaque,
+                                        "target_node_id": dst_id,
+                                        "role": format!("{role:?}"),
+                                    })
+                                }
+                                NodeRefCore::Concept { node_id: src_id, rank } => json!({
+                                    "source_type": "concept",
+                                    "source_id": src_id,
+                                    "source_rank": rank,
                                     "target_node_id": dst_id,
                                     "role": format!("{role:?}"),
-                                })
-                            }
-                            NodeRefCore::Concept { node_id: src_id, rank } => json!({
-                                "source_type": "concept",
-                                "source_id": src_id,
-                                "source_rank": rank,
-                                "target_node_id": dst_id,
-                                "role": format!("{role:?}"),
-                            }),
-                        };
-                        upward_edges.push(edge_json);
+                                }),
+                            };
+                            upward_edges.push(edge_json);
+                        }
                     }
 
                     let mut notes = Vec::new();
-                    for entry in &repo.cache.snap.blackboard {
-                        if entry.concept_node_id != Some(node.node_id) {
-                            continue;
-                        }
-                        if let Some(aid) = effective_asset_id {
-                            if entry.asset_id != Some(aid) {
-                                continue;
+                    if let Some(entries) = concept_bb {
+                        for entry in entries {
+                            if let Some(aid) = effective_asset_id {
+                                if entry.asset_id != Some(aid) {
+                                    continue;
+                                }
                             }
+                            for &pid in &entry.evidence_proj_ids {
+                                evidence_set.insert(pid);
+                            }
+                            notes.push(json!({
+                                "author": entry.author,
+                                "asset_id": entry.asset_id,
+                                "summary": entry.summary,
+                                "evidence_proj_ids": entry.evidence_proj_ids,
+                            }));
                         }
-                        for &pid in &entry.evidence_proj_ids {
-                            evidence_set.insert(pid);
-                        }
-                        notes.push(json!({
-                            "author": entry.author,
-                            "asset_id": entry.asset_id,
-                            "summary": entry.summary,
-                            "evidence_proj_ids": entry.evidence_proj_ids,
-                        }));
                     }
 
                     if let Some(aid) = effective_asset_id {
@@ -1652,23 +2402,6 @@ pub(crate) fn handle_federated_tool_call(
                                 .is_some_and(|p| p.asset_id == aid)
                         });
                         if notes.is_empty() && !has_asset_evidence {
-                            continue;
-                        }
-                    }
-
-                    if let Some(q) = &q_lower {
-                        let note_matches = notes.iter().any(|n| {
-                            n["summary"]
-                                .as_str()
-                                .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-                                || n["author"]
-                                    .as_str()
-                                    .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-                        });
-                        let matches = node.label.to_ascii_lowercase().contains(q)
-                            || gist.to_ascii_lowercase().contains(q)
-                            || note_matches;
-                        if !matches {
                             continue;
                         }
                     }
@@ -1687,7 +2420,7 @@ pub(crate) fn handle_federated_tool_call(
                     }));
                 }
 
-                for entry in &repo.cache.snap.blackboard {
+                for entry in &active_snap.blackboard {
                     if unlinked_blackboard.len() >= limit {
                         break;
                     }
@@ -1888,20 +2621,23 @@ pub(crate) fn handle_federated_tool_call(
                         linked_refs,
                     )
                     .map_err(|e| format!("{e:?}"))?;
-                    if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
-                        db_path
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join("router.vdb"),
-                    ) {
-                        use holix_rs::semantic::{
-                            Embedder, FeatureHashEmbedder, SemanticId, SemanticKind, VectorRouter,
-                        };
-                        if let Ok(vec) = FeatureHashEmbedder.embed(body) {
-                            let _ = router.upsert(
-                                SemanticId::new(SemanticKind::Blackboard, entry_id as u64),
-                                &vec,
-                            );
+                    let (embedder, router_dim) = fed.local.cache.resolve_embedder(&db_path);
+                    if embedder.dim() == router_dim {
+                        if let Ok(mut router) = holix_rs::semantic::OrionRouter::open(
+                            db_path
+                                .parent()
+                                .unwrap_or_else(|| Path::new("."))
+                                .join("router.vdb"),
+                        ) {
+                            use holix_rs::semantic::{
+                                SemanticId, SemanticKind, VectorRouter,
+                            };
+                            if let Ok(vec) = embedder.embed(body) {
+                                let _ = router.upsert(
+                                    SemanticId::new(SemanticKind::Blackboard, entry_id as u64),
+                                    &vec,
+                                );
+                            }
                         }
                     }
                     Ok(json!({ "entry_id": entry_id, "status": "active" }))
@@ -2219,15 +2955,8 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
-    if let Some(pinned) = crate::model_cfg::read_pinned_manifest(db_path) {
-        if pinned.embedder_id != "feature_hash:64" {
-            let (_embedder, warning) = crate::model_cfg::load_embedder_offline(&pinned.embedder_id);
-            if let Some(w) = warning {
-                eprintln!("{w}");
-            }
-        }
-    }
     let mut fed = FederatedCache::new(db_path);
+    let _ = fed.local.cache.resolve_embedder(db_path);
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
@@ -2266,7 +2995,15 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let tool_args = req.params.get("arguments").unwrap_or(&Value::Null);
-                match handle_federated_tool_call(&mut fed, tool_name, tool_args) {
+                let t0 = std::time::Instant::now();
+                let call_res = handle_federated_tool_call(&mut fed, tool_name, tool_args);
+                if holix_timing_enabled() {
+                    eprintln!(
+                        "[holix-timing] tool={tool_name} tool_call_ms={:.2}",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                match call_res {
                     Ok(val) => ok_resp(
                         id,
                         json!({

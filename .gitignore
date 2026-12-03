@@ -10,11 +10,9 @@ formal/lake-manifest.json
 formal/HolixGenerated/
 **/*.llbc
 
-# Gitignored rough docs & local reports (epic-skeleton / read-manifest)
+# Gitignored rough docs & local environments (repo-workflow / epic-skeleton)
 .agents/
-docs/
-reports/
+.rough_docs/
+.venv/
+dist/
 AGENTS.md
-ROADMAP.md
-CORE_ARCHITECTURE.md
-tasks/

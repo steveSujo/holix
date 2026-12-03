@@ -1707,16 +1707,74 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
                             );
                             let _ = stream.write_all(hdr.as_bytes());
                             let _ = stream.write_all(body);
-                        } else if path.ends_with("model.safetensors") {
+                        } else if path.ends_with(".m2v") {
                             match mode {
                                 Mode::Ok => {
-                                    let body = b"SAFETENS";
+                                    fn ieee_crc32(data: &[u8]) -> u32 {
+                                        let mut crc: u32 = 0xffff_ffff;
+                                        for &b in data {
+                                            crc ^= u32::from(b);
+                                            for _ in 0..8 {
+                                                let mask = (crc & 1).wrapping_neg();
+                                                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                                            }
+                                        }
+                                        !crc
+                                    }
+                                    let dims = 256u32;
+                                    let vocab_size = 1u32;
+                                    let table_cap = 4u32;
+                                    let tok = b"code";
+                                    let mut slots = vec![0u8; (table_cap as usize) * 16];
+                                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                                    for &b in tok {
+                                        h ^= b as u64;
+                                        h = h.wrapping_mul(0x0100_0000_01b3);
+                                    }
+                                    let sidx = (h as usize) & ((table_cap as usize) - 1);
+                                    let base = sidx * 16;
+                                    slots[base..base + 8].copy_from_slice(&h.to_le_bytes());
+                                    slots[base + 8..base + 12].copy_from_slice(&0u32.to_le_bytes());
+                                    slots[base + 12..base + 14].copy_from_slice(&(tok.len() as u16).to_le_bytes());
+                                    slots[base + 14..base + 16].copy_from_slice(&0u16.to_le_bytes());
+                                    let vocab_offset = 64u64;
+                                    let strings_offset = vocab_offset + slots.len() as u64;
+                                    let scales_offset = strings_offset + 4u64;
+                                    let mut weights_offset = scales_offset + 4u64;
+                                    while !weights_offset.is_multiple_of(32) {
+                                        weights_offset += 1;
+                                    }
+                                    let mut payload = Vec::new();
+                                    payload.extend_from_slice(&slots);
+                                    payload.extend_from_slice(tok);
+                                    payload.extend_from_slice(&1.0f32.to_le_bytes());
+                                    while (64 + payload.len()) < weights_offset as usize {
+                                        payload.push(0);
+                                    }
+                                    payload.extend(std::iter::repeat_n(1u8, dims as usize));
+                                    let crc = ieee_crc32(&payload);
+                                    let mut body = Vec::with_capacity(64 + payload.len());
+                                    body.extend_from_slice(b"M2V_DATA");
+                                    body.extend_from_slice(&1u16.to_le_bytes());
+                                    body.extend_from_slice(&0u16.to_le_bytes());
+                                    body.extend_from_slice(&dims.to_le_bytes());
+                                    body.extend_from_slice(&vocab_size.to_le_bytes());
+                                    body.extend_from_slice(&table_cap.to_le_bytes());
+                                    body.extend_from_slice(&u32::MAX.to_le_bytes());
+                                    body.extend_from_slice(&crc.to_le_bytes());
+                                    body.extend_from_slice(&vocab_offset.to_le_bytes());
+                                    body.extend_from_slice(&strings_offset.to_le_bytes());
+                                    body.extend_from_slice(&scales_offset.to_le_bytes());
+                                    body.extend_from_slice(&weights_offset.to_le_bytes());
+                                    body.extend_from_slice(&payload);
                                     let hdr = format!(
                                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                         body.len()
                                     );
                                     let _ = stream.write_all(hdr.as_bytes());
-                                    let _ = stream.write_all(body);
+                                    let _ = stream.write_all(&body);
+                                    let _ = stream.flush();
+                                    let _ = stream.shutdown(std::net::Shutdown::Write);
                                 }
                                 Mode::NotFoundWeights => {
                                     let _ = stream.write_all(
@@ -1797,15 +1855,14 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // 3. Incomplete dir is flagged by `list` and replaced atomically by `pull`, forwarding HF_TOKEN.
+    // 3. Corrupt .m2v is flagged by `list` and replaced atomically by `pull`, forwarding HF_TOKEN.
     {
         let base = std::env::temp_dir().join(format!("holix_pull_ok_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let model_dir = base
-            .join(".holix")
-            .join("models")
-            .join("minishlab--potion-code-16M-v2");
-        std::fs::create_dir_all(&model_dir).unwrap();
+        let models_dir = base.join(".holix").join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let model_file = models_dir.join("blink-code-16m-256.m2v");
+        std::fs::write(&model_file, b"corrupt-m2v").unwrap();
 
         let list_incomplete = Command::new(exe)
             .args(["model", "list"])
@@ -1816,7 +1873,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
         assert!(list_incomplete.status.success());
         let list_txt = String::from_utf8_lossy(&list_incomplete.stdout);
         assert!(
-            list_txt.contains("minishlab--potion-code-16M-v2 (incomplete)"),
+            list_txt.contains("blink-code-16m-256.m2v (incomplete)"),
             "expected incomplete marker, got: {list_txt}"
         );
 
@@ -1837,9 +1894,7 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
             String::from_utf8_lossy(&pull_out.stderr)
         );
         assert!(saw_auth.load(Ordering::Relaxed), "expected HF_TOKEN Authorization header");
-        for f in ["config.json", "modules.json", "tokenizer.json", "model.safetensors"] {
-            assert!(model_dir.join(f).is_file(), "missing {f}");
-        }
+        assert!(model_file.is_file(), "missing {}", model_file.display());
 
         let list_ready = Command::new(exe)
             .args(["model", "list"])
@@ -1849,9 +1904,1148 @@ fn model_pull_downloads_atomically_and_cleans_up_on_http_error() {
             .unwrap();
         let list_ready_txt = String::from_utf8_lossy(&list_ready.stdout);
         assert!(
-            list_ready_txt.contains("minishlab--potion-code-16M-v2 (ready)"),
+            list_ready_txt.contains("blink-code-16m-256.m2v (ready)"),
             "expected ready marker, got: {list_ready_txt}"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+#[test]
+fn large_directory_ingest_scales_linearly_without_per_file_restore() {
+    let base = std::env::temp_dir().join(format!("holix_m18_ingest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let src_dir = base.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    for i in 0..1700 {
+        std::fs::write(
+            src_dir.join(format!("mod_{i:04}.rs")),
+            format!("pub fn func_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let ingest_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_ingest",
+            "arguments": {
+                "path": src_dir.to_string_lossy(),
+                "no_semantic": true
+            }
+        }
+    });
+
+    let t0 = std::time::Instant::now();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{ingest_req}").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let line = stdout.lines().next().unwrap();
+    let resp: Value = serde_json::from_str(line).unwrap();
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["ingested"], 1700);
+    assert_eq!(payload["assets"], 1700);
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "1700-file ingest took {:?}, expected < 15s",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ingest_skips_dot_dirs_and_prunes_deleted_assets_under_target() {
+    let base = std::env::temp_dir().join(format!(".worktrees_m18_002_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let docs = base.join("docs");
+    let vendor = docs.join("vendor");
+    let evap = docs.join(".evaporated");
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::create_dir_all(&evap).unwrap();
+    std::fs::write(docs.join("keep.md"), "# Keep\nVisible doc\n").unwrap();
+    std::fs::write(vendor.join("b.md"), "# VendorB\nUniqueVendorToken\n").unwrap();
+    std::fs::write(evap.join("secret.md"), "# Evap\nHiddenDotDirToken\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let req1 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_ingest",
+            "arguments": { "path": docs.to_string_lossy(), "no_semantic": true }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req1}").unwrap();
+    }
+    let out1 = child.wait_with_output().unwrap();
+    assert!(out1.status.success());
+    let line1 = String::from_utf8(out1.stdout).unwrap();
+    let resp1: Value = serde_json::from_str(line1.lines().next().unwrap()).unwrap();
+    let p1: Value = serde_json::from_str(resp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p1["ingested"], 2, "expected keep.md + b.md only, got: {p1}");
+    assert_eq!(p1["assets"], 2, "expected 2 assets, got: {p1}");
+
+    // Delete docs/vendor/b.md and re-ingest docs.
+    std::fs::remove_file(vendor.join("b.md")).unwrap();
+
+    let mut child2 = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reqs2 = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "holix_ingest",
+                "arguments": { "path": docs.to_string_lossy(), "no_semantic": true }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "holix_discover",
+                "arguments": { "query": "UniqueVendorToken", "max_token_budget": 256 }
+            }
+        }),
+    ];
+    {
+        let stdin = child2.stdin.as_mut().unwrap();
+        for r in &reqs2 {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8(out2.stdout).unwrap();
+    let lines2: Vec<&str> = stdout2.lines().collect();
+    let resp2: Value = serde_json::from_str(lines2[0]).unwrap();
+    let p2: Value = serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p2["assets"], 1, "expected deleted b.md pruned, got: {p2}");
+
+    let resp3: Value = serde_json::from_str(lines2[1]).unwrap();
+    let p3: Value = serde_json::from_str(resp3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        p3["projections"].as_array().unwrap().len(),
+        0,
+        "expected deleted b.md absent from discover, got: {p3}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn discover_multi_word_query_uses_fts5_and_avoids_full_store_scans() {
+    let base = std::env::temp_dir().join(format!("holix_m18_003_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let holix_dir = base.join(".holix");
+    std::fs::create_dir_all(&holix_dir).unwrap();
+    let db_path = holix_dir.join("index.db");
+
+    let mut snap = holix_rs::persist::IndexSnapshot::default();
+    let mut pid: u32 = 1;
+    for aid in 1..=1000u64 {
+        let uri = format!("src/file_{aid:04}.rs");
+        snap.assets.insert(
+            aid,
+            (
+                holix_rs::store::AssetRecord {
+                    asset_id: aid,
+                    modality: holix_core_verified::coords::Modality::Text,
+                    payload_len: 100,
+                    uri,
+                    mtime_ms: 1,
+                    locator: None,
+                    immutable: true,
+                    tags: std::collections::BTreeMap::new(),
+                },
+                aid,
+            ),
+        );
+        for j in 0..50u32 {
+            let label = if aid == 42 && j == 0 {
+                "fn demo std::vec foo-bar needle_multi_word target".to_string()
+            } else {
+                format!("fn filler_{aid}_{j} unrelated_symbol_{j}")
+            };
+            snap.projections.insert(
+                pid,
+                holix_rs::store::FoldedProjection {
+                    id: pid,
+                    asset_id: aid,
+                    modality: holix_core_verified::coords::Modality::Text,
+                    extractor_id: 1,
+                    coord: holix_core_verified::coords::Coordinate::TextRange {
+                        start_char: 0,
+                        end_char: 10,
+                    },
+                    layer_tokens: vec![16],
+                    kinds: vec![holix_core_verified::tokens::TokenKind::Semantic],
+                    label,
+                },
+            );
+            pid += 1;
+        }
+    }
+    holix_rs::persist::save_snapshot(&db_path, &snap).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut send_and_read = |req: &Value| -> Value {
+        use std::io::BufRead;
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // Warm up server load (load_snapshot + snap.restore) once.
+    let warmup = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "tools/call",
+        "params": { "name": "holix_discover", "arguments": { "asset_id": 1, "max_token_budget": 128 } }
+    });
+    let _ = send_and_read(&warmup);
+
+    let reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "query": "needle_multi_word target", "max_token_budget": 256 } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "query": "std::vec foo-bar", "max_token_budget": 256 } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "asset_id": 42, "max_token_budget": 256 } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "holix_discover", "arguments": { "ref": "holix://local/src/file_0042.rs#b:0-10", "max_token_budget": 256 } }
+        }),
+    ];
+
+    let t0 = std::time::Instant::now();
+    for (idx, r) in reqs.iter().enumerate() {
+        let resp = send_and_read(r);
+        assert!(resp.get("error").is_none(), "req {} error: {resp}", idx + 1);
+        let p: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            !p["projections"].as_array().unwrap().is_empty(),
+            "req {} expected hits, got: {p}",
+            idx + 1
+        );
+    }
+    let elapsed = t0.elapsed();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let max_secs = if cfg!(debug_assertions) { 20 } else { 6 };
+    assert!(
+        elapsed < std::time::Duration::from_secs(max_secs),
+        "4 discover calls on 50k projections took {:?}, expected < {max_secs}s",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn concepts_query_filters_before_scanning_edges_and_blackboard() {
+    let base = std::env::temp_dir().join(format!("holix_m18_004_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let holix_dir = base.join(".holix");
+    std::fs::create_dir_all(&holix_dir).unwrap();
+    let db_path = holix_dir.join("index.db");
+
+    let mut snap = holix_rs::persist::IndexSnapshot::default();
+    snap.assets.insert(
+        1,
+        (
+            holix_rs::store::AssetRecord {
+                asset_id: 1,
+                modality: holix_core_verified::coords::Modality::Text,
+                payload_len: 100,
+                uri: "src/lib.rs".to_string(),
+                mtime_ms: 1,
+                locator: None,
+                immutable: true,
+                tags: std::collections::BTreeMap::new(),
+            },
+            1,
+        ),
+    );
+    snap.projections.insert(
+        1,
+        holix_rs::store::FoldedProjection {
+            id: 1,
+            asset_id: 1,
+            modality: holix_core_verified::coords::Modality::Text,
+            extractor_id: 1,
+            coord: holix_core_verified::coords::Coordinate::TextRange {
+                start_char: 0,
+                end_char: 10,
+            },
+            layer_tokens: vec![16],
+            kinds: vec![holix_core_verified::tokens::TokenKind::Semantic],
+            label: "fn anchor".to_string(),
+        },
+    );
+
+    for cid in 1..=2000u32 {
+        let label = if cid == 1999 {
+            "NeedleConceptTarget".to_string()
+        } else {
+            format!("FillerConcept_{cid}")
+        };
+        snap.concept_nodes.insert(
+            cid,
+            (
+                holix_rs::lattice_index::ConceptNode {
+                    node_id: cid,
+                    rank: 1,
+                    label,
+                },
+                format!("Gist for {cid}"),
+            ),
+        );
+        for _ in 0..5 {
+            snap.edges.push((
+                holix_core_verified::lattice::NodeRefCore::Projection {
+                    proj_id: 1,
+                    is_only_opaque: false,
+                },
+                cid,
+                holix_core_verified::lattice::EdgeRole::Defines,
+            ));
+        }
+        snap.blackboard.push(holix_rs::blackboard::BlackboardEntry {
+            author: "bench".to_string(),
+            concept_node_id: Some(cid),
+            asset_id: Some(1),
+            summary: format!("note {cid}"),
+            evidence_proj_ids: vec![1],
+        });
+    }
+    holix_rs::persist::save_snapshot(&db_path, &snap).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let mut child = Command::new(exe)
+        .current_dir(&base)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut send_and_read = |req: &Value| -> Value {
+        use std::io::BufRead;
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let _ = send_and_read(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "tools/call",
+        "params": { "name": "holix_concepts", "arguments": { "concept_node_id": 1 } }
+    }));
+
+    let t0 = std::time::Instant::now();
+    let resp = send_and_read(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "holix_concepts", "arguments": { "query": "NeedleConceptTarget" } }
+    }));
+    let elapsed = t0.elapsed();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let p: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let list = p["concepts"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["node_id"], 1999);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "holix_concepts query took {:?}, expected < 500ms",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn m2v_single_file_atomic_pull_verifies_crc32_and_pins_manifest() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn ieee_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        if hash == 0 { 1 } else { hash }
+    }
+
+    let dims = 256u32;
+    let tokens = ["m2v_target", "atomic", "pull", "fallback"];
+    let vocab_size = tokens.len() as u32;
+    let table_cap = 16u32;
+    let mut strings = Vec::new();
+    let mut slots = vec![0u8; (table_cap as usize) * 16];
+    for (idx, tok) in tokens.iter().enumerate() {
+        let str_off = strings.len() as u32;
+        strings.extend_from_slice(tok.as_bytes());
+        let hash = fnv1a_64(tok.as_bytes());
+        let mut slot_idx = (hash as usize) & ((table_cap as usize) - 1);
+        while slots[slot_idx * 16..slot_idx * 16 + 8] != [0u8; 8] {
+            slot_idx = (slot_idx + 1) & ((table_cap as usize) - 1);
+        }
+        let base = slot_idx * 16;
+        slots[base..base + 8].copy_from_slice(&hash.to_le_bytes());
+        slots[base + 8..base + 12].copy_from_slice(&str_off.to_le_bytes());
+        slots[base + 12..base + 14].copy_from_slice(&(tok.len() as u16).to_le_bytes());
+        slots[base + 14..base + 16].copy_from_slice(&(idx as u16).to_le_bytes());
+    }
+    let vocab_offset = 64u64;
+    let strings_offset = vocab_offset + slots.len() as u64;
+    let scales_offset = strings_offset + strings.len() as u64;
+    let mut weights_offset = scales_offset + (vocab_size as u64) * 4;
+    while !weights_offset.is_multiple_of(32) {
+        weights_offset += 1;
+    }
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&slots);
+    payload.extend_from_slice(&strings);
+    for _ in 0..vocab_size {
+        payload.extend_from_slice(&1.0f32.to_le_bytes());
+    }
+    while (64 + payload.len()) < weights_offset as usize {
+        payload.push(0);
+    }
+    for r in 0..vocab_size as usize {
+        for c in 0..dims as usize {
+            let w: i8 = if c == (r * 37) % (dims as usize) { 100 } else { 5 };
+            payload.push(w as u8);
+        }
+    }
+    let crc = ieee_crc32(&payload);
+    let mut m2v_bytes = Vec::with_capacity(64 + payload.len());
+    m2v_bytes.extend_from_slice(b"M2V_DATA");
+    m2v_bytes.extend_from_slice(&1u16.to_le_bytes());
+    m2v_bytes.extend_from_slice(&0u16.to_le_bytes());
+    m2v_bytes.extend_from_slice(&dims.to_le_bytes());
+    m2v_bytes.extend_from_slice(&vocab_size.to_le_bytes());
+    m2v_bytes.extend_from_slice(&table_cap.to_le_bytes());
+    m2v_bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    m2v_bytes.extend_from_slice(&crc.to_le_bytes());
+    m2v_bytes.extend_from_slice(&vocab_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&strings_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&scales_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&weights_offset.to_le_bytes());
+    m2v_bytes.extend_from_slice(&payload);
+
+    // Also verify Arc<dyn Embedder> injection compiles cleanly.
+    let emb_arc: Arc<dyn holix_rs::semantic::Embedder> = Arc::new(
+        holix_rs::semantic::M2vEmbedder::from_bytes(&m2v_bytes, "m2v:blink-code-16m-256").unwrap(),
+    );
+    assert_eq!(emb_arc.dim(), 256);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_bg = Arc::clone(&hits);
+    let stop_bg = Arc::clone(&stop);
+    let bytes_bg = m2v_bytes.clone();
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes_bg.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&bytes_bg);
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base = std::env::temp_dir().join("holix_tdd_m19_003_m2v_pull");
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn m2v_target_fn() {}\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_holix");
+    let endpoint = format!("http://{addr}");
+
+    // 1) Initial pull downloads and verifies CRC32.
+    let out1 = Command::new(exe)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HF_ENDPOINT", &endpoint)
+        .args(["model", "pull", "base"])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2) Second pull skips re-download on intact .m2v.
+    let out2 = Command::new(exe)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HF_ENDPOINT", &endpoint)
+        .args(["model", "pull", "base"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3) Corrupting cached .m2v triggers replacement download.
+    let cached_m2v = home.join(".holix").join("models").join("blink-code-16m-256.m2v");
+    std::fs::write(&cached_m2v, b"corrupt-truncated").unwrap();
+    let out3 = Command::new(exe)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HF_ENDPOINT", &endpoint)
+        .args(["model", "pull", "code"])
+        .output()
+        .unwrap();
+    assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 4) Ingest with --model code pins m2v:blink-code-16m-256:0x<crc32> in StoreManifest.
+    let db_path = repo.join(".holix").join("index.db");
+    let ingest = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "ingest", "--model", "code", "."])
+        .output()
+        .unwrap();
+    assert!(ingest.status.success(), "{}", String::from_utf8_lossy(&ingest.stderr));
+    let manifest_raw = std::fs::read_to_string(repo.join(".holix").join("manifest.json")).unwrap();
+    let expected_pin = format!("m2v:blink-code-16m-256:0x{crc:08x}");
+    assert!(manifest_raw.contains(&expected_pin), "manifest: {manifest_raw}");
+
+    // 4b) holix_discover + holix_annotate succeed using cached M2vEmbedder while .m2v is present.
+    let mut child_ok = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child_ok.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_annotate","arguments":{"target_ref":"holix://local/lib.rs#b:0-27","summary":"m2v_target note"}}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"holix_discover","arguments":{"query":"m2v_target","max_token_budget":512}}})).unwrap();
+    }
+    let ok_out = child_ok.wait_with_output().unwrap();
+    assert!(ok_out.status.success(), "{}", String::from_utf8_lossy(&ok_out.stderr));
+    let ok_stdout = String::from_utf8(ok_out.stdout).unwrap();
+    assert!(ok_stdout.contains("m2v_target_fn"), "stdout: {ok_stdout}");
+
+    // 4c) Legacy manifest embedder_id migration via `holix reindex --model blink-code-16m-256` preserves annotations.
+    let legacy_manifest = manifest_raw.replace(&expected_pin, "m2v:blink-8m-256:0x12345678");
+    std::fs::write(repo.join(".holix").join("manifest.json"), &legacy_manifest).unwrap();
+    let reindex_out = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "reindex", "--model", "blink-code-16m-256"])
+        .output()
+        .unwrap();
+    assert!(reindex_out.status.success(), "{}", String::from_utf8_lossy(&reindex_out.stderr));
+    let migrated_manifest = std::fs::read_to_string(repo.join(".holix").join("manifest.json")).unwrap();
+    assert!(migrated_manifest.contains(&expected_pin), "migrated manifest: {migrated_manifest}");
+
+    // 5) Removing pinned .m2v skips 256-dim router.vdb and degrades cleanly to FTS5 in holix serve.
+    std::fs::remove_file(&cached_m2v).unwrap();
+    let mut child = Command::new(exe)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--db", db_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"holix_discover","arguments":{"query":"m2v_target_fn","max_token_budget":512}}})).unwrap();
+    }
+    let serve_out = child.wait_with_output().unwrap();
+    assert!(serve_out.status.success(), "{}", String::from_utf8_lossy(&serve_out.stderr));
+    let stderr = String::from_utf8_lossy(&serve_out.stderr);
+    assert!(stderr.contains("holix model pull"), "stderr: {stderr}");
+    let stdout = String::from_utf8(serve_out.stdout).unwrap();
+    assert!(stdout.contains("m2v_target_fn"), "stdout: {stdout}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn orion_0_4_mem_and_fs_store_modes_cosine_and_i64_bitcast_e2e() {
+    use holix_rs::semantic::{
+        i64_to_u64_bits, l2_distance_to_cosine, u64_to_i64_bits, OrionRouter, SemanticId,
+        SemanticKind, VectorRouter, SMALL_CATALOG_SCAN_THRESHOLD,
+    };
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OrionRouter>();
+
+    // 1) u64 <-> i64 bitcast round-trip preserves high-nibble SemanticKind tags.
+    let sid = SemanticId::new(SemanticKind::Annotation, 42);
+    let as_i64 = u64_to_i64_bits(sid.raw());
+    let back = SemanticId::from_raw(i64_to_u64_bits(as_i64));
+    assert_eq!(back, sid);
+    assert_eq!(back.kind(), Some(SemanticKind::Annotation));
+    assert_eq!(back.local_id(), 42);
+
+    // 2) In-memory mode: two-point cosine check (high >= 0.90 and low <= 0.15).
+    let mut mem = OrionRouter::in_memory(4);
+    mem.upsert(SemanticId::new(SemanticKind::Fold, 1), &[1.0, 0.0, 0.0, 0.0])
+        .unwrap();
+    mem.upsert(SemanticId::new(SemanticKind::Fold, 2), &[0.95, 0.3122, 0.0, 0.0])
+        .unwrap();
+    mem.upsert(SemanticId::new(SemanticKind::Fold, 3), &[0.0, 1.0, 0.0, 0.0])
+        .unwrap();
+    let hits = mem
+        .search_kinds(&[1.0, 0.0, 0.0, 0.0], 3, &[SemanticKind::Fold])
+        .unwrap();
+    assert_eq!(hits.len(), 3);
+    let cos_exact = l2_distance_to_cosine(hits[0].1);
+    let cos_high = l2_distance_to_cosine(hits[1].1);
+    let cos_low = l2_distance_to_cosine(hits[2].1);
+    assert!(cos_exact >= 0.999, "cos_exact={cos_exact}");
+    assert!(cos_high >= 0.90, "expected >= 0.90, got {cos_high}");
+    assert!(cos_low <= 0.15, "expected <= 0.15, got {cos_low}");
+
+    // 3) Small-catalog threshold crossing (1,999 -> 2,005) without dropping earlier entries.
+    use holix_rs::semantic::{Embedder, FeatureHashEmbedder};
+    let mut scale_router = OrionRouter::in_memory(64);
+    let mut target_vec = [0.0f32; 64];
+    FeatureHashEmbedder
+        .embed_into("needle_alpha_entry bucket_0", &mut target_vec)
+        .unwrap();
+    scale_router
+        .upsert(SemanticId::new(SemanticKind::Fold, 1), &target_vec)
+        .unwrap();
+    let mut buf = [0.0f32; 64];
+    for i in 2..=1999u64 {
+        FeatureHashEmbedder
+            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 97), &mut buf)
+            .unwrap();
+        scale_router
+            .upsert(SemanticId::new(SemanticKind::Fold, i), &buf)
+            .unwrap();
+    }
+    assert_eq!(scale_router.len(), SMALL_CATALOG_SCAN_THRESHOLD - 1);
+    assert!(!scale_router.is_using_hnsw());
+    let pre_hits = scale_router
+        .search_kinds(&target_vec, 1, &[SemanticKind::Fold])
+        .unwrap();
+    assert_eq!(pre_hits[0].0.local_id(), 1);
+
+    for i in 2000..=2005u64 {
+        FeatureHashEmbedder
+            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 97), &mut buf)
+            .unwrap();
+        scale_router
+            .upsert(SemanticId::new(SemanticKind::Fold, i), &buf)
+            .unwrap();
+    }
+    assert_eq!(scale_router.len(), 2005);
+    assert!(scale_router.is_using_hnsw());
+    let post_hits = scale_router
+        .search_kinds(&target_vec, 5, &[SemanticKind::Fold])
+        .unwrap();
+    assert!(
+        post_hits.iter().any(|(sid, _)| sid.local_id() == 1),
+        "expected entry #1 to remain reachable after 1999->2005 HNSW promotion, got {:?}",
+        post_hits
+    );
+
+    // 4) fs-store mode: VectorDatabase memmap2 open + open_ro.
+    let dir = std::env::temp_dir().join("holix_tdd_m19_004_orion_fs");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vdb_path = dir.join("router.vdb");
+    {
+        let mut fs_router = OrionRouter::open(&vdb_path).unwrap();
+        fs_router
+            .upsert(SemanticId::new(SemanticKind::Fold, 7), &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+    }
+    let ro = OrionRouter::open_ro(&vdb_path).unwrap();
+    let ro_hits = ro
+        .search_kinds(&[1.0, 0.0, 0.0, 0.0], 1, &[SemanticKind::Fold])
+        .unwrap();
+    assert_eq!(ro_hits[0].0.local_id(), 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discover_queries_sqlite_directly_without_full_restore_or_stat() {
+    use holix_rs::ingest::ingest_bytes;
+    use holix_rs::persist::{save_snapshot, IndexSnapshot};
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_tdd_m21_003_direct_sql");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+
+    let mut snap = IndexSnapshot::default();
+    for i in 0..100 {
+        let fname = format!("mod_{i:03}.rs");
+        let p = base.join(&fname);
+        let code = if i == 42 {
+            "/// Allocates slab cache.\npub fn target_slab_alloc() -> usize { 42 }\n".to_string()
+        } else {
+            format!("pub fn helper_{i}() -> usize {{ {i} }}\n")
+        };
+        std::fs::write(&p, &code).unwrap();
+        ingest_bytes(
+            &mut snap,
+            p.to_string_lossy().to_string(),
+            None,
+            "rs",
+            code.as_bytes(),
+            false,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    let db_path = base.join(".holix/index.db");
+    save_snapshot(&db_path, &snap).unwrap();
+
+    // Remove the 99 non-target files so a full-repo sync_dirty_assets scan would drop them or stat 100 files.
+    for i in 0..100 {
+        if i != 42 {
+            let _ = std::fs::remove_file(base.join(format!("mod_{i:03}.rs")));
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req_discover = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_discover",
+            "arguments": { "query": "target_slab_alloc", "max_token_budget": 256 }
+        }
+    });
+    let req_concepts = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_concepts",
+            "arguments": { "query": "target_slab_alloc", "limit": 10 }
+        }
+    });
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .env("HOLIX_TIMING", "1")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req_discover}").unwrap();
+        writeln!(stdin, "{req_concepts}").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let mut lines = stdout.lines();
+    let disc: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let disc_payload: Value =
+        serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = disc_payload["projections"].as_array().unwrap();
+    assert!(
+        projs.iter().any(|p| p["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("target_slab_alloc")),
+        "expected target_slab_alloc in discover output: {disc_payload}"
+    );
+    let concepts: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert!(concepts["result"].is_object());
+    assert!(
+        !stderr.contains("open_sqlite_ms="),
+        "holix_discover/holix_concepts must bypass full snap.restore(); stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("tool_call_ms="),
+        "expected HOLIX_TIMING=1 tool_call_ms on stderr; stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn discover_skips_depth0_unfold_on_fts_hit_and_bounds_fallback() {
+    use holix_rs::ingest::ingest_bytes;
+    use holix_rs::persist::{
+        load_depth1_proj_ids_for_clusters, load_snapshot_readonly, save_depth0_metadata,
+        save_snapshot, IndexSnapshot,
+    };
+    use holix_rs::semantic::{Embedder, FeatureHashEmbedder, OrionRouter};
+    use holix_rs::store::Depth0Cluster;
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_tdd_m22_002_bounded_unfold");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+
+    let mut snap = IndexSnapshot::default();
+    let mut header_src = String::new();
+    for i in 0..120 {
+        header_src.push_str(&format!("static inline int mega_fn_{i:03}(void) {{ return {i}; }}\n"));
+    }
+    let header_path = base.join("mega_header.h");
+    std::fs::write(&header_path, &header_src).unwrap();
+    ingest_bytes(
+        &mut snap,
+        header_path.to_string_lossy().to_string(),
+        None,
+        "h",
+        header_src.as_bytes(),
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+
+    let driver_path = base.join("driver.c");
+    let driver_src = "int nvme_probe_queue(void) { return 0; }\n";
+    std::fs::write(&driver_path, driver_src).unwrap();
+    ingest_bytes(
+        &mut snap,
+        driver_path.to_string_lossy().to_string(),
+        None,
+        "c",
+        driver_src.as_bytes(),
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+
+    let db_path = base.join(".holix/index.db");
+    save_snapshot(&db_path, &snap).unwrap();
+
+    // Simulate a legacy v2.2.0 mega-cluster on mega_header.h + a small cluster on driver.c.
+    let header_aid = snap
+        .assets
+        .iter()
+        .find(|(_, (a, _))| a.uri.ends_with("mega_header.h"))
+        .map(|(id, _)| *id)
+        .unwrap();
+    let driver_aid = snap
+        .assets
+        .iter()
+        .find(|(_, (a, _))| a.uri.ends_with("driver.c"))
+        .map(|(id, _)| *id)
+        .unwrap();
+    let h_pids: Vec<u32> = snap
+        .projections
+        .values()
+        .filter(|p| p.asset_id == header_aid)
+        .map(|p| p.id)
+        .collect();
+    let d_pids: Vec<u32> = snap
+        .projections
+        .values()
+        .filter(|p| p.asset_id == driver_aid)
+        .map(|p| p.id)
+        .collect();
+    let c1 = Depth0Cluster {
+        cluster_id: 1,
+        asset_id: header_aid,
+        start_proj_id: *h_pids.iter().min().unwrap(),
+        end_proj_id: *h_pids.iter().max().unwrap(),
+    };
+    let c2 = Depth0Cluster {
+        cluster_id: 2,
+        asset_id: driver_aid,
+        start_proj_id: *d_pids.iter().min().unwrap(),
+        end_proj_id: *d_pids.iter().max().unwrap(),
+    };
+    let embedder = FeatureHashEmbedder;
+    let v1 = embedder.embed("mega_header mega_fn_000").unwrap();
+    let v2 = embedder.embed("driver nvme_probe_queue").unwrap();
+    let vdb_path = base.join(".holix/router.vdb");
+    let _ = OrionRouter::build_depth0(
+        Some(&vdb_path),
+        &[(c1, v1), (c2, v2)],
+        &[],
+        vec![0.0; embedder.dim()],
+        embedder.dim(),
+    )
+    .unwrap();
+    save_depth0_metadata(&db_path, &[c1, c2], &vec![0.0; embedder.dim()]).unwrap();
+
+    // Per-cluster quota (32) must cap c1 at 32 while still returning c2's projections (no starvation).
+    let unfolded = load_depth1_proj_ids_for_clusters(&db_path, &[c1, c2], 32).unwrap();
+    let c1_count = unfolded.iter().filter(|pid| h_pids.contains(pid)).count();
+    let c2_count = unfolded.iter().filter(|pid| d_pids.contains(pid)).count();
+    assert_eq!(c1_count, 32);
+    assert!(c2_count >= 1);
+
+    // Read-only open must succeed without SQLITE_READONLY.
+    let ro_snap = load_snapshot_readonly(&db_path).unwrap();
+    assert_eq!(ro_snap.projections.len(), snap.projections.len());
+
+    // Live MCP FTS5 hit + zero-open_sqlite_ms check.
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_discover",
+            "arguments": { "query": "nvme_probe_queue", "max_token_budget": 256 }
+        }
+    });
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .env("HOLIX_TIMING", "1")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{req}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("open_sqlite_ms="));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hydrate_bypasses_ensure_loaded_for_byte_and_symbol_refs() {
+    use holix_rs::ingest::ingest_bytes;
+    use holix_rs::persist::{save_snapshot, IndexSnapshot};
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_tdd_m22_003_direct_hydrate");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+
+    let c_path = base.join("folio_ops.c");
+    let orig_src = "/* v1 */\nvoid folio_lock(void) { /* lock_v1 */ }\n";
+    std::fs::write(&c_path, orig_src).unwrap();
+
+    let mut snap = IndexSnapshot::default();
+    ingest_bytes(
+        &mut snap,
+        "folio_ops.c".to_string(),
+        None,
+        "c",
+        orig_src.as_bytes(),
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let disk_mtime = std::fs::metadata(&c_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    for (asset, _) in snap.assets.values_mut() {
+        asset.mtime_ms = disk_mtime;
+    }
+    let db_path = base.join(".holix/index.db");
+    save_snapshot(&db_path, &snap).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req_b = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_hydrate",
+            "arguments": { "ref": "holix://local/folio_ops.c#b:0-8", "discovery_mode": false }
+        }
+    });
+    let req_sym = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_hydrate",
+            "arguments": { "ref": "holix://local/folio_ops.c#folio_lock", "discovery_mode": false }
+        }
+    });
+
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .env("HOLIX_TIMING", "1")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req_b}").unwrap();
+        writeln!(stdin, "{req_sym}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let mut lines = stdout.lines();
+    let resp_b: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let pay_b: Value =
+        serde_json::from_str(resp_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_b["text"].as_str().unwrap().contains("/* v1 */"));
+    assert!(!pay_b["reindexed"].as_bool().unwrap());
+
+    let resp_sym: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let pay_sym: Value =
+        serde_json::from_str(resp_sym["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_sym["text"].as_str().unwrap().contains("lock_v1"));
+    assert!(!pay_sym["reindexed"].as_bool().unwrap());
+
+    assert!(
+        !stderr.contains("open_sqlite_ms="),
+        "clean holix_hydrate must bypass repo.ensure_loaded(); stderr: {stderr}"
+    );
+
+    // Dirty-file self-heal on #b: ref (and #sym ref) must still detect drift and reindex.
+    let edited_src = "/* v2_edited */\nvoid folio_lock(void) { /* lock_v2 */ }\n";
+    std::fs::write(&c_path, edited_src).unwrap();
+    let mut child2 = Command::new(bin)
+        .arg("serve")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child2.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req_b}").unwrap();
+        writeln!(stdin, "{req_sym}").unwrap();
+    }
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8(out2.stdout).unwrap();
+    let mut lines2 = stdout2.lines();
+    let resp_b2: Value = serde_json::from_str(lines2.next().unwrap()).unwrap();
+    let pay_b2: Value =
+        serde_json::from_str(resp_b2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_b2["reindexed"].as_bool().unwrap());
+    assert!(pay_b2["text"].as_str().unwrap().contains("/* v2_edited */"));
+
+    let resp_sym2: Value = serde_json::from_str(lines2.next().unwrap()).unwrap();
+    let pay_sym2: Value =
+        serde_json::from_str(resp_sym2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_sym2["text"].as_str().unwrap().contains("lock_v2"));
+    let _ = std::fs::remove_dir_all(&base);
 }

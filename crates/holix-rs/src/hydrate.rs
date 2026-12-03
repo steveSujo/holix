@@ -1,5 +1,8 @@
+#[cfg(feature = "fs-store")]
 use std::fs::File;
+#[cfg(feature = "fs-store")]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(feature = "fs-store")]
 use std::path::{Path, PathBuf};
 
 use holix_core_verified::coords::{validate_coordinate, Coordinate};
@@ -22,7 +25,15 @@ pub enum HydrateError {
     SpanExceedsMaxBytes,
     StaleFileLength,
     StaleContentHash,
+    InvalidUtf8,
     Io(String),
+}
+
+/// Computes the 64-bit FNV-1a content hash of a raw byte slice.
+pub fn hash_bytes_64(bytes: &[u8]) -> u64 {
+    let mut hasher = StreamingHash64::default();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 /// Validates discovery gate, coordinate bounds, and `max_hydrate_bytes`, returning `(offset, len)`.
@@ -88,12 +99,74 @@ pub trait BlobSource {
     }
 }
 
+/// In-memory `BlobSource` keyed by logical asset URI for zero-FS and `wasm32` consumers.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryBlobSource {
+    blobs: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl MemoryBlobSource {
+    /// Creates an empty `MemoryBlobSource`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces raw bytes for a logical `uri`.
+    pub fn insert(&mut self, uri: impl Into<String>, bytes: Vec<u8>) {
+        self.blobs.insert(uri.into(), bytes);
+    }
+
+    /// Removes raw bytes for a logical `uri`.
+    pub fn remove(&mut self, uri: &str) -> Option<Vec<u8>> {
+        self.blobs.remove(uri)
+    }
+}
+
+impl BlobSource for MemoryBlobSource {
+    fn content_len(&self, asset: &AssetRecord) -> Result<u64, HydrateError> {
+        let key = asset.locator.as_deref().unwrap_or(&asset.uri);
+        self.blobs
+            .get(key)
+            .map(|b| b.len() as u64)
+            .ok_or(HydrateError::UnknownAsset)
+    }
+
+    fn read_range(
+        &self,
+        asset: &AssetRecord,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, HydrateError> {
+        let key = asset.locator.as_deref().unwrap_or(&asset.uri);
+        let bytes = self.blobs.get(key).ok_or(HydrateError::UnknownAsset)?;
+        let start = usize::try_from(offset).map_err(|_| HydrateError::SpanExceedsMaxBytes)?;
+        let count = usize::try_from(len).map_err(|_| HydrateError::SpanExceedsMaxBytes)?;
+        let end = start
+            .checked_add(count)
+            .ok_or(HydrateError::InvalidCoordinate)?;
+        if end > bytes.len() {
+            return Err(HydrateError::StaleFileLength);
+        }
+        Ok(bytes[start..end].to_vec())
+    }
+
+    fn read_all(&self, asset: &AssetRecord) -> Result<Vec<u8>, HydrateError> {
+        let key = asset.locator.as_deref().unwrap_or(&asset.uri);
+        self.blobs
+            .get(key)
+            .cloned()
+            .ok_or(HydrateError::UnknownAsset)
+    }
+}
+
 /// Filesystem-backed `BlobSource` resolving relative URIs against an optional workspace root.
+#[cfg(feature = "fs-store")]
 #[derive(Debug, Clone, Default)]
 pub struct FsBlobSource {
     pub root: Option<PathBuf>,
 }
 
+#[cfg(feature = "fs-store")]
 impl FsBlobSource {
     /// Creates an `FsBlobSource` resolving paths directly (relative to CWD when not absolute).
     pub fn new() -> Self {
@@ -120,6 +193,7 @@ impl FsBlobSource {
     }
 }
 
+#[cfg(feature = "fs-store")]
 impl BlobSource for FsBlobSource {
     fn content_len(&self, asset: &AssetRecord) -> Result<u64, HydrateError> {
         let path = self.resolve_path(asset);
@@ -211,7 +285,28 @@ pub fn hydrate_projection_with_source(
     source.read_range(asset, offset, len)
 }
 
+/// Hydrates a projection span as UTF-8 text, failing closed on invalid UTF-8 boundaries.
+pub fn hydrate_projection_utf8_with_source(
+    store: &IndexStore,
+    proj_id: u32,
+    discovery_mode: bool,
+    max_hydrate_bytes: u64,
+    expected_hash: Option<u64>,
+    source: &dyn BlobSource,
+) -> Result<String, HydrateError> {
+    let bytes = hydrate_projection_with_source(
+        store,
+        proj_id,
+        discovery_mode,
+        max_hydrate_bytes,
+        expected_hash,
+        source,
+    )?;
+    String::from_utf8(bytes).map_err(|_| HydrateError::InvalidUtf8)
+}
+
 /// Lazily reads only the exact byte span for `proj_id` from disk using `FsBlobSource`.
+#[cfg(feature = "fs-store")]
 pub fn hydrate_projection(
     store: &IndexStore,
     proj_id: u32,
@@ -254,7 +349,7 @@ fn verify_hydrate_gate_no_panic() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fs-store"))]
 mod tests {
     use super::{hydrate_projection, HydrateError, DEFAULT_MAX_HYDRATE_BYTES};
     use crate::persist::content_hash_64;

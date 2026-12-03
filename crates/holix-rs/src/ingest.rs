@@ -78,68 +78,28 @@ pub fn ingest_markdown_or_code(
                 .find(|a| a.join(".holix").join("queries").is_dir())
                 .map(std::path::Path::to_path_buf)
                 .or_else(|| std::env::current_dir().ok());
-            let mut cache = crate::ast_queries::AstParserCache::new();
-            let res = cache.extract_captures(repo_root.as_deref(), ast_lang, text);
+            thread_local! {
+                static AST_CACHE: std::cell::RefCell<crate::ast_queries::AstParserCache> =
+                    std::cell::RefCell::new(crate::ast_queries::AstParserCache::new());
+            }
+            let res = AST_CACHE.with(|cell| {
+                cell.borrow_mut()
+                    .extract_captures(repo_root.as_deref(), ast_lang, text)
+            });
             for diag in res.diagnostics {
                 eprintln!("{diag}");
             }
             if !res.symbols.is_empty() {
-                let mut ids = Vec::new();
-                let outline_names: Vec<&str> = res
-                    .symbols
-                    .iter()
-                    .take(12)
-                    .map(|s| s.name.as_str())
-                    .collect();
-                let outline_proj = *next_proj_id;
-                *next_proj_id = next_proj_id.saturating_add(1);
-                let outline_label = make_projection_label(&format!(
-                    "outline: {} [{}]",
-                    uri,
-                    outline_names.join(", ")
-                ));
-                store.insert_projection(FoldedProjection {
-                    id: outline_proj,
+                return insert_captured_symbols(
+                    store,
                     asset_id,
+                    &uri,
                     modality,
                     extractor_id,
-                    coord: Coordinate::TextRange {
-                        start_char: 0,
-                        end_char: text.len() as u64,
-                    },
-                    layer_tokens: vec![estimate_text_tokens(outline_label.len())],
-                    kinds: vec![TokenKind::Semantic],
-                    label: outline_label,
-                })?;
-                ids.push(outline_proj);
-
-                for sym in res.symbols {
-                    let proj_id = *next_proj_id;
-                    *next_proj_id = next_proj_id.saturating_add(1);
-                    let doc_part = sym
-                        .doc
-                        .as_deref()
-                        .map(|d| format!(" — {}", d.trim()))
-                        .unwrap_or_default();
-                    let label = make_projection_label(&format!("{}{}", sym.name, doc_part));
-                    let d0 = estimate_text_tokens(sym.name.len().max(4));
-                    let d1 = estimate_text_tokens(sym.end_byte.saturating_sub(sym.start_byte));
-                    store.insert_projection(FoldedProjection {
-                        id: proj_id,
-                        asset_id,
-                        modality,
-                        extractor_id,
-                        coord: Coordinate::TextRange {
-                            start_char: sym.start_byte as u64,
-                            end_char: sym.end_byte as u64,
-                        },
-                        layer_tokens: vec![d0, d1],
-                        kinds: vec![TokenKind::Semantic],
-                        label,
-                    })?;
-                    ids.push(proj_id);
-                }
-                return Ok(ids);
+                    text.len(),
+                    &res.symbols,
+                    next_proj_id,
+                );
             }
         }
     }
@@ -614,6 +574,83 @@ pub enum AstLanguage {
     Markdown,
 }
 
+#[cfg(feature = "ast-core")]
+#[allow(clippy::too_many_arguments)]
+fn insert_captured_symbols(
+    store: &mut IndexStore,
+    asset_id: u64,
+    uri: &str,
+    modality: Modality,
+    extractor_id: u32,
+    text_len: usize,
+    symbols: &[crate::ast_queries::CapturedSymbol],
+    next_proj_id: &mut u32,
+) -> Result<Vec<u32>, IngestError> {
+    let mut ids = Vec::new();
+    let outline_names: Vec<String> = symbols
+        .iter()
+        .take(12)
+        .map(|s| match &s.parent_name {
+            Some(p) => format!("{p}::{}", s.name),
+            None => s.name.clone(),
+        })
+        .collect();
+    let outline_proj = *next_proj_id;
+    *next_proj_id = next_proj_id.saturating_add(1);
+    let outline_label = make_projection_label(&format!(
+        "outline: {} [{}]",
+        uri,
+        outline_names.join(", ")
+    ));
+    store.insert_projection(FoldedProjection {
+        id: outline_proj,
+        asset_id,
+        modality,
+        extractor_id,
+        coord: Coordinate::TextRange {
+            start_char: 0,
+            end_char: text_len as u64,
+        },
+        layer_tokens: vec![estimate_text_tokens(outline_label.len())],
+        kinds: vec![TokenKind::Semantic],
+        label: outline_label,
+    })?;
+    ids.push(outline_proj);
+
+    for sym in symbols {
+        let proj_id = *next_proj_id;
+        *next_proj_id = next_proj_id.saturating_add(1);
+        let display_name = match &sym.parent_name {
+            Some(p) => format!("{p}::{}", sym.name),
+            None => sym.name.clone(),
+        };
+        let doc_part = sym
+            .doc
+            .as_deref()
+            .map(|d| format!(" — {}", d.trim()))
+            .unwrap_or_default();
+        let label = make_projection_label(&format!("{display_name}{doc_part}"));
+        let d0 = estimate_text_tokens(display_name.len().max(4));
+        let d1 = estimate_text_tokens(sym.end_byte.saturating_sub(sym.start_byte));
+        store.insert_projection(FoldedProjection {
+            id: proj_id,
+            asset_id,
+            modality,
+            extractor_id,
+            coord: Coordinate::TextRange {
+                start_char: sym.start_byte as u64,
+                end_char: sym.end_byte as u64,
+            },
+            layer_tokens: vec![d0, d1],
+            kinds: vec![TokenKind::Semantic],
+            label,
+        })?;
+        store.insert_projection_callees(proj_id, sym.calls.join(" "));
+        ids.push(proj_id);
+    }
+    Ok(ids)
+}
+
 /// Deterministic Tree-sitter AST slicer emitting Fold Layer 1 symbol projections.
 #[cfg(feature = "ast-core")]
 pub fn ingest_tree_sitter_ast(
@@ -643,32 +680,22 @@ pub fn ingest_tree_sitter_ast(
                 asset_id,
                 modality: Modality::Text,
                 payload_len: text.len() as u64,
-                uri,
+                uri: uri.clone(),
                 mtime_ms: 0,
                 locator: None,
                 immutable: false,
                 tags: std::collections::BTreeMap::new(),
             })?;
-            let mut ids = Vec::new();
-            for sym in res.symbols {
-                let proj_id = *next_proj_id;
-                *next_proj_id = next_proj_id.saturating_add(1);
-                store.insert_projection(FoldedProjection {
-                    id: proj_id,
-                    asset_id,
-                    modality: Modality::Text,
-                    extractor_id,
-                    coord: Coordinate::TextRange {
-                        start_char: sym.start_byte as u64,
-                        end_char: sym.end_byte as u64,
-                    },
-                    layer_tokens: vec![estimate_text_tokens(sym.end_byte.saturating_sub(sym.start_byte))],
-                    kinds: vec![TokenKind::Semantic],
-                    label: make_projection_label(&sym.name),
-                })?;
-                ids.push(proj_id);
-            }
-            return Ok(ids);
+            return insert_captured_symbols(
+                store,
+                asset_id,
+                &uri,
+                Modality::Text,
+                extractor_id,
+                text.len(),
+                &res.symbols,
+                next_proj_id,
+            );
         }
     }
     ingest_markdown_or_code(
@@ -867,34 +894,72 @@ pub fn ingest_bytes(
         .iter()
         .find(|(_, (asset, _))| asset.uri == logical_uri)
         .map(|(&aid, _)| aid);
-    let asset_id = match existing_id {
-        Some(aid) => {
-            snap.drop_asset(aid);
-            aid
-        }
-        None => snap
-            .assets
-            .keys()
-            .max()
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1),
-    };
+    if let Some(aid) = existing_id {
+        snap.drop_asset(aid);
+    }
 
-    let mut next_proj_id = snap
-        .projections
+    let mut next_asset_id = snap
+        .assets
         .keys()
-        .max()
+        .next_back()
         .copied()
         .unwrap_or(0)
         .saturating_add(1);
+    let mut next_proj_id = snap
+        .projections
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    ingest_bytes_with_ids(
+        snap,
+        logical_uri,
+        locator,
+        ext_or_mime,
+        bytes,
+        immutable,
+        tags,
+        existing_id,
+        &mut next_asset_id,
+        &mut next_proj_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_bytes_with_ids(
+    snap: &mut crate::persist::IndexSnapshot,
+    logical_uri: String,
+    locator: Option<String>,
+    ext_or_mime: &str,
+    bytes: &[u8],
+    immutable: bool,
+    tags: std::collections::BTreeMap<String, String>,
+    forced_asset_id: Option<u64>,
+    next_asset_id: &mut u64,
+    next_proj_id: &mut u32,
+) -> Result<u64, IngestError> {
+    if bytes.is_empty() {
+        return Err(IngestError::EmptyPayload);
+    }
+
+    let asset_id = match forced_asset_id {
+        Some(aid) => aid,
+        None => {
+            let aid = *next_asset_id;
+            *next_asset_id = aid.saturating_add(1);
+            aid
+        }
+    };
 
     let ext = ext_or_mime.trim().trim_start_matches('.').to_ascii_lowercase();
     let is_pdf = ext == "pdf" || ext == "application/pdf";
     let mut tmp_store = IndexStore::new();
 
     if is_pdf {
-        let proj_id = next_proj_id;
+        let proj_id = *next_proj_id;
+        *next_proj_id = proj_id.saturating_add(1);
         let kind = if holix_core_verified::pdf::pdf_bounds::has_pdf_header(bytes) {
             TokenKind::Semantic
         } else {
@@ -941,18 +1006,18 @@ pub fn ingest_bytes(
             bytes,
             immutable,
             tags,
-            &mut next_proj_id,
+            next_proj_id,
         );
     }
 
     let text_opt = std::str::from_utf8(bytes).ok();
     let proj_ids = if let Some(text) = text_opt {
         if ext == "yml" || ext == "yaml" || ext == "application/yaml" || ext == "text/yaml" {
-            ingest_yaml(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+            ingest_yaml(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?
         } else if cfg!(feature = "csv-xlsx") && (ext == "csv" || ext == "text/csv") {
             #[cfg(feature = "csv-xlsx")]
             {
-                ingest_csv(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+                ingest_csv(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?
             }
             #[cfg(not(feature = "csv-xlsx"))]
             {
@@ -962,7 +1027,7 @@ pub fn ingest_bytes(
             #[cfg(feature = "lean")]
             {
                 let (pids, _, _) =
-                    ingest_lean(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?;
+                    ingest_lean(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?;
                 pids
             }
             #[cfg(not(feature = "lean"))]
@@ -972,7 +1037,7 @@ pub fn ingest_bytes(
         } else if cfg!(feature = "email") && (ext == "eml" || ext == "message/rfc822") {
             #[cfg(feature = "email")]
             {
-                ingest_eml(&mut tmp_store, asset_id, logical_uri, 1, text, &mut next_proj_id)?
+                ingest_eml(&mut tmp_store, asset_id, logical_uri, 1, text, next_proj_id)?
             }
             #[cfg(not(feature = "email"))]
             {
@@ -991,7 +1056,7 @@ pub fn ingest_bytes(
                 logical_uri,
                 1,
                 text,
-                &mut next_proj_id,
+                next_proj_id,
             )?
         } else {
             #[cfg(feature = "tree-sitter-ast")]
@@ -1010,7 +1075,7 @@ pub fn ingest_bytes(
                         1,
                         lang,
                         text,
-                        &mut next_proj_id,
+                        next_proj_id,
                     )?
                 } else {
                     ingest_markdown_or_code(
@@ -1020,7 +1085,7 @@ pub fn ingest_bytes(
                         Modality::Text,
                         1,
                         text,
-                        &mut next_proj_id,
+                        next_proj_id,
                     )?
                 }
             }
@@ -1033,12 +1098,13 @@ pub fn ingest_bytes(
                     Modality::Text,
                     1,
                     text,
-                    &mut next_proj_id,
+                    next_proj_id,
                 )?
             }
         }
     } else {
-        let proj_id = next_proj_id;
+        let proj_id = *next_proj_id;
+        *next_proj_id = proj_id.saturating_add(1);
         tmp_store.register_asset(AssetRecord {
             asset_id,
             modality: Modality::Binary,
@@ -1078,6 +1144,9 @@ pub fn ingest_bytes(
     for pid in proj_ids {
         if let Some(proj) = tmp_store.projection(pid) {
             snap.projections.insert(pid, proj.clone());
+        }
+        if let Some(callees) = tmp_store.projection_callees().get(&pid) {
+            snap.projection_callees.insert(pid, callees.clone());
         }
     }
     Ok(asset_id)
@@ -1662,7 +1731,7 @@ mod tests {
             &mut next_id,
         )
         .unwrap();
-        assert_eq!(rs_ids.len(), 2);
+        assert_eq!(rs_ids.len(), 3);
 
         let py_ids = ingest_tree_sitter_ast(
             &mut store,
@@ -1917,6 +1986,112 @@ stories:
                 .iter()
                 .any(|p| p.label.contains("calc_value") && p.unfolded_tokens(1).is_some()),
             "expected calc_value projection with depth-1 layer tokens"
+        );
+    }
+
+    #[cfg(feature = "ast-core")]
+    #[test]
+    fn ast_captures_attach_parent_name_attributes_python_docstrings_and_ts_exports() {
+        let mut cache = crate::ast_queries::AstParserCache::new();
+
+        // 1. Rust: impl_item parent_name + attribute-aware /// / /** doc attachment
+        let rs_src = "struct Foo;\nimpl Foo {\n    /// Opens Foo cleanly.\n    #[inline]\n    pub fn open() {}\n}\n";
+        let rs_res = cache.extract_captures(None, crate::ast_queries::AstLang::Rust, rs_src);
+        let open_sym = rs_res
+            .symbols
+            .iter()
+            .find(|s| s.name == "open")
+            .expect("expected Rust open symbol");
+        assert_eq!(open_sym.parent_name.as_deref(), Some("Foo"));
+        let open_doc = open_sym.doc.as_deref().unwrap_or("");
+        assert!(
+            open_doc.contains("Opens Foo cleanly") && !open_doc.contains("///"),
+            "unexpected Rust doc: {open_doc:?}"
+        );
+
+        // 2. Python: class + method docstrings (no leakage) + parent_name + call capture
+        let py_src = "class Service:\n    \"\"\"Service docstring\"\"\"\n    def run(self):\n        \"\"\"Run service\"\"\"\n        helper()\n";
+        let py_res = cache.extract_captures(None, crate::ast_queries::AstLang::Python, py_src);
+        let svc_sym = py_res
+            .symbols
+            .iter()
+            .find(|s| s.name == "Service")
+            .expect("expected Python Service symbol");
+        assert_eq!(svc_sym.doc.as_deref(), Some("Service docstring"));
+        let run_sym = py_res
+            .symbols
+            .iter()
+            .find(|s| s.name == "run")
+            .expect("expected Python run symbol");
+        assert_eq!(run_sym.parent_name.as_deref(), Some("Service"));
+        assert_eq!(run_sym.doc.as_deref(), Some("Run service"));
+        assert!(
+            run_sym.calls.iter().any(|c| c == "helper"),
+            "expected helper call on run: {:?}",
+            run_sym.calls
+        );
+
+        // 3. TypeScript: JSDoc + export_statement inner @fold.name (function, const, class)
+        let ts_src = "/** Greets user */\nexport function greet() { return ok(); }\nexport const arrow = () => 1;\nexport class Greeter {}\n";
+        let ts_res = cache.extract_captures(None, crate::ast_queries::AstLang::TypeScript, ts_src);
+        let greets: Vec<_> = ts_res.symbols.iter().filter(|s| s.name == "greet").collect();
+        assert_eq!(greets.len(), 1, "greet should emit once: {:?}", ts_res.symbols);
+        assert!(greets[0].is_export);
+        assert!(
+            greets[0]
+                .doc
+                .as_deref()
+                .unwrap_or("")
+                .contains("Greets user"),
+            "expected JSDoc on greet: {:?}",
+            greets[0].doc
+        );
+        let arrows: Vec<_> = ts_res.symbols.iter().filter(|s| s.name == "arrow").collect();
+        assert_eq!(arrows.len(), 1, "arrow should emit once: {:?}", ts_res.symbols);
+        assert!(arrows[0].is_export);
+        let greeters: Vec<_> = ts_res.symbols.iter().filter(|s| s.name == "Greeter").collect();
+        assert_eq!(greeters.len(), 1, "Greeter should emit once: {:?}", ts_res.symbols);
+        assert!(greeters[0].is_export);
+
+        // 4. Unified ingest_tree_sitter_ast output matches ingest_markdown_or_code
+        let mut store_a = IndexStore::new();
+        let mut pid_a = 1u32;
+        ingest_markdown_or_code(
+            &mut store_a,
+            1,
+            "src/foo.rs".to_string(),
+            Modality::Text,
+            1,
+            rs_src,
+            &mut pid_a,
+        )
+        .unwrap();
+
+        let mut store_b = IndexStore::new();
+        let mut pid_b = 1u32;
+        super::ingest_tree_sitter_ast(
+            &mut store_b,
+            1,
+            "src/foo.rs".to_string(),
+            1,
+            super::AstLanguage::Rust,
+            rs_src,
+            &mut pid_b,
+        )
+        .unwrap();
+
+        let labels_a: Vec<&str> = store_a.projections().iter().map(|p| p.label.as_str()).collect();
+        let labels_b: Vec<&str> = store_b.projections().iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels_a, labels_b);
+        assert!(
+            labels_b.iter().any(|l| l.starts_with("outline: src/foo.rs [")),
+            "expected outline projection: {labels_b:?}"
+        );
+        assert!(
+            labels_b
+                .iter()
+                .any(|l| l.contains("Foo::open — Opens Foo cleanly.")),
+            "expected Foo::open label: {labels_b:?}"
         );
     }
 }

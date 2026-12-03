@@ -27,9 +27,9 @@ Where `B` is raw corpus bytes, `N` is indexed entries (folds, edges, blackboard,
 
 | Operation | Time | Space / Disk |
 | :--- | :--- | :--- |
-| **`holix ingest` (full)** | `O(B + N * D * log N)` | Disk `O(N * D)`, zero raw file copies |
-| **`holix ingest` (incremental)** | `O(B_dirty + n_dirty * D * log N)` | Appends to `.vdb.delta` without rewriting `.vdb` |
-| **`holix_discover` (warm)** | `O(ef * D * log N + K log K)` | RAM `O(K + ef)` per query |
+| **`holix ingest` (full)** | `O(B + N_c * D * log N_c)` | Disk `O(N_c * D)` `Depth 0` centroids, zero raw file copies |
+| **`holix ingest` (incremental)** | `O(B_dirty + n_dirty * D * log N_c)` | Updates dirty asset centroids without rewriting untouched files |
+| **`holix_discover` (warm)** | `O(ef * D * log N_c + K log K)` | Direct SQLite `FTS5` + bounded `Depth 1` re-rank (`<= 512` candidates) |
 | **`holix_hydrate` (byte spans)** | `O(S)` bounded | RAM `O(S) <= 4 MiB` (Layer 1 fail-closed gate) |
 
 
@@ -88,16 +88,19 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
 
 | Crate | Feature | Purpose |
 | :--- | :--- | :--- |
-| `holix-rs` | `sqlite` *(default)* | Enables SQLite WAL snapshot persistence and `FTS5` `projections_fts` search |
-| `holix-rs` | `semantic` *(default)* | Enables `orion-vdb` HNSW vector routing (`.holix/router.vdb`) and hybrid RRF discovery |
-| `holix-rs` | `model2vec` *(enabled in `holix-cli`)* | Offline `model2vec-rs` static embeddings (`quantize_int8`) with `FeatureHashEmbedder` / FTS5 fallback |
-| `holix-rs` | `pdf` *(enabled in `holix-cli`)* | Pure-Rust per-page PDF text extraction (`lopdf`), structural outline, and `#p:N` hydration |
-| `holix-rs` | `ast-bundle` *(enabled in `holix-cli`)* | Bundled `arborium-*` grammars (`lang-c`, `lang-rust`, `lang-python`, `lang-typescript`) and overridable `.scm` queries |
+| `holix-rs` | `sqlite` | Enables SQLite WAL snapshot persistence and `FTS5` `projections_fts` search |
+| `holix-rs` | `orion-mem` | Enables in-memory `orion-vdb` HNSW routing (`wasm32`-compatible) |
+| `holix-rs` | `semantic` | Enables `orion-mem` semantic routing and hybrid RRF discovery |
+| `holix-rs` | `m2v` | Enables offline `m2v` static embeddings (`quantize_int8`) with `FeatureHashEmbedder` / lexical fallback |
+| `holix-rs` | `m2v-par` | Enables Rayon parallel `m2v` batch embedding (`>= 64` texts) |
+| `holix-rs` | `fs-store` | Enables `sqlite`, `orion-mem`, disk `orion-vdb/storage`, `orion-vdb/rayon`, and `m2v?/rayon` |
+| `holix-rs` | `pdf` | Pure-Rust per-page PDF text extraction (`lopdf`), structural outline, and `#p:N` hydration |
+| `holix-rs` | `ast-bundle` | Bundled `arborium-*` grammars (`lang-c`, `lang-rust`, `lang-python`, `lang-typescript`) and overridable `.scm` queries |
 | `holix-rs` | `csv-xlsx` | Slices `.csv` and `.xlsx` (`calamine`) into 50-row chunks with searchable header and cell previews |
 | `holix-rs` | `email` | Slices `.eml` headers (folded RFC 5322 lines) and text bodies while stubbing base64 MIME attachments |
-| `holix-cli` | `model2vec` *(default)* | Enables `holix model pull` (`ureq` + `rustls` atomic staged download) and local `model2vec-rs` inference |
+| `holix-cli` | `m2v` *(default)* | Enables `holix model pull` (`ureq` + `rustls` CRC32 download) and local `m2v` inference (`blink-code-16m-256`) |
 
-`holix-rs` with `--no-default-features` stays strictly zero-dependency.
+`holix-rs` has `default = []`, so `--no-default-features` stays strictly zero-dependency and `wasm32`-compatible (`orion-mem` + `m2v`).
 
 ## Key Features
 
@@ -124,7 +127,7 @@ fn example() -> Result<(), Box<dyn std::error::Error>> {
 
 ## CLI Reference and Quickstart
 
-**Prebuilt Binaries:** Download `v1.5.0` archives and `.sha256` checksums for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/steveSujo/holix/releases/latest).
+**Prebuilt Binaries:** Download `v2.2.1` archives and `.sha256` checksums for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/steveSujo/holix/releases/latest).
 
 Or install from crates.io:
 
@@ -199,11 +202,11 @@ cargo test --release -p holix-cli --test mcp_e2e niah_benchmark_measures_recall_
 
 ## External Benchmarks ([`holix-bench`](https://github.com/steveSujo/holix-bench))
 
-External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix` (`v1.5.0`, `--release`, warm `OrionRouter`) across multi-format workspaces, `32k`–`131k` Paul Graham essay haystacks, `AmazonScience/document-haystack` PDFs, and a sparse Linux kernel tree ([`v1.5.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.5.0.md) · [`v1.4.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.4.0.md) · [`v1.3.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md)):
+External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-bench) test `holix` (`--release`, warm `OrionRouter`) across multi-format workspaces, `32k` to `131k` Paul Graham essay haystacks, `AmazonScience/document-haystack` PDFs, and a sparse Linux kernel tree ([`v1.5.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.5.0.md) · [`v1.4.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.4.0.md) · [`v1.3.0`](https://github.com/steveSujo/holix-bench/blob/main/results/v1.3.0.md)):
 
 | Suite | Raw Input | Holix Tokens | Reduction | Recall | Ingest | MCP Latency |
 | :--- | :--- | ---: | ---: | :---: | ---: | ---: |
-| [`linux_kernel`](https://github.com/steveSujo/holix-bench/tree/main/suites/linux_kernel)¹ | `7.92M` tokens (`3,119` files, `30.2 MB`) | `709` | `99.99%` | `4/4` | `~29.9 min` | `66.3 s` |
+| [`linux_kernel`](https://github.com/steveSujo/holix-bench/tree/main/suites/linux_kernel)¹ | `7.92M` tokens (`3,119` files, `30.22 MB`) | `653` | `99.99%` | `4/4` | `57.5 s` | `1.34 s` |
 | [`mixed_workspace`](https://github.com/steveSujo/holix-bench/tree/main/suites/mixed_workspace) | `161.6k` tokens (`.md`/`.csv`/`.eml` + mount) | `101` | `99.94%` | `3/3` | `3.5 s` | `524 ms` |
 | [`text_niah` (`32k`)](https://github.com/steveSujo/holix-bench/tree/main/suites/text_niah) | `32.9k` tokens | `23` | `99.93%` | `1/1` | `2.0 s` | `88 ms` |
 | [`text_niah` (`65k`)](https://github.com/steveSujo/holix-bench/tree/main/suites/text_niah) | `65.7k` tokens | `23` | `99.96%` | `1/1` | `2.0 s` | `104 ms` |
@@ -212,7 +215,7 @@ External suites in [`steveSujo/holix-bench`](https://github.com/steveSujo/holix-
 | [`pdf_haystack` (`synthetic`)](https://github.com/steveSujo/holix-bench/tree/main/suites/pdf_haystack) | `0.47 MB` (`23` PDFs, `690` pages) | `1,013` | — | `3/3` | `4.2 s` | `1.5 s` |
 | [`pdf_haystack` (`document-haystack`)](https://github.com/steveSujo/holix-bench/tree/main/suites/pdf_haystack)³ | `54.14 MB` (`6` PDFs, `> 4 MiB` each) | `1,799` | — | `6/6` | `8.2 s` | `4.7 s` |
 
-1. **`linux_kernel`:** `161,835` projections; `103` discover + `606` hydrate tokens. Ingest split: `6.7 min` `index.db` + `23.2 min` `router.vdb` (hit `30 min` timeout).
+1. **`linux_kernel` (`v2.2.1`):** `103` discover + `550` hydrate tokens (`99.9918%` reduction), `4.92 MB` `router.vdb`, `48.74 MB` `index.db`, `1.34 s` across 4 `holix_discover` + 4 `holix_hydrate` round-trips. Remaining suites show `v1.5.0` baselines unless noted.
 2. **`prose_paraphrase`:** Measured on `v1.3.0`.
 3. **`document-haystack`:** `1,521` discover + `6/6` `#p:N` page hydrations (`0` `SpanExceedsMaxBytes` errors via `lopdf` page-by-page decoding and Layer 1's `allow_raw_hydration` gate).
 

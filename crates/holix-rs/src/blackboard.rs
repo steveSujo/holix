@@ -48,7 +48,11 @@ pub fn retrieve_context_with_tags(
     if max_results == 0 {
         return None;
     }
-    let mut pairs = store.candidates_matching(query.requested_depth as usize, text_query);
+    let mut pairs = store.candidates_matching_for_asset(
+        query.filter.required_asset_id,
+        query.requested_depth as usize,
+        text_query,
+    );
     if !required_tags.is_empty() {
         pairs.retain(|(_, cand)| {
             store.asset(cand.asset_id).is_some_and(|asset| {
@@ -57,6 +61,53 @@ pub fn retrieve_context_with_tags(
                     .all(|(k, v)| asset.tags.get(k) == Some(v))
             })
         });
+    }
+    let cands: Vec<_> = pairs.iter().map(|(_, c)| *c).collect();
+    let mut out_indices = vec![0usize; max_results];
+    let summary = pack_within_budget(&cands, query, &mut out_indices)?;
+
+    let mut projections = Vec::with_capacity(summary.selected_count);
+    for &idx in out_indices.iter().take(summary.selected_count) {
+        let &(proj_id, _) = pairs.get(idx)?;
+        if let Some(proj) = store.projection(proj_id) {
+            projections.push(proj.clone());
+        }
+    }
+
+    Some(RetrievalBundle {
+        summary,
+        projections,
+        raw_hydration_allowed: allow_raw_hydration(query.discovery_mode),
+    })
+}
+
+/// Packs pre-selected `candidate_ids` (e.g. from SQLite FTS5) in `O(k)` without scanning `store`.
+pub fn retrieve_context_from_ids(
+    store: &IndexStore,
+    query: RetrievalQueryCore,
+    max_results: usize,
+    candidate_ids: &[u32],
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Option<RetrievalBundle> {
+    if max_results == 0 {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(candidate_ids.len());
+    for &pid in candidate_ids {
+        let Some(cand) = store.candidate_for_projection(pid, query.requested_depth as usize) else {
+            continue;
+        };
+        if !required_tags.is_empty() {
+            let tag_ok = store.asset(cand.asset_id).is_some_and(|asset| {
+                required_tags
+                    .iter()
+                    .all(|(k, v)| asset.tags.get(k) == Some(v))
+            });
+            if !tag_ok {
+                continue;
+            }
+        }
+        pairs.push((pid, cand));
     }
     let cands: Vec<_> = pairs.iter().map(|(_, c)| *c).collect();
     let mut out_indices = vec![0usize; max_results];
@@ -91,8 +142,40 @@ pub fn retrieve_context_hybrid(
     if max_results == 0 {
         return None;
     }
-    let lexical_pairs = store.candidates_matching(query.requested_depth as usize, Some(text_query));
+    let lexical_pairs = store.candidates_matching_for_asset(
+        query.filter.required_asset_id,
+        query.requested_depth as usize,
+        Some(text_query),
+    );
     let lexical_ids: Vec<u32> = lexical_pairs.iter().map(|(pid, _)| *pid).collect();
+    retrieve_context_hybrid_with_lexical(
+        store,
+        router,
+        embedder,
+        query,
+        max_results,
+        text_query,
+        &lexical_ids,
+        required_tags,
+    )
+}
+
+/// Runs hybrid lexical + semantic RRF retrieval using pre-computed `lexical_ids` (e.g. from FTS5).
+#[cfg(feature = "semantic")]
+#[allow(clippy::too_many_arguments)]
+pub fn retrieve_context_hybrid_with_lexical(
+    store: &IndexStore,
+    router: &dyn crate::semantic::VectorRouter,
+    embedder: &dyn crate::semantic::Embedder,
+    query: RetrievalQueryCore,
+    max_results: usize,
+    text_query: &str,
+    lexical_ids: &[u32],
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Option<RetrievalBundle> {
+    if max_results == 0 {
+        return None;
+    }
 
     let vec_hits: Vec<(u32, f32)> = embedder
         .embed(text_query)
@@ -109,25 +192,38 @@ pub fn retrieve_context_hybrid(
         })
         .unwrap_or_default();
 
+    retrieve_context_hybrid_with_resolved_vec(store, query, max_results, lexical_ids, &vec_hits, required_tags)
+}
+
+/// Hybrid retrieval fusing `lexical_ids` and pre-resolved `(proj_id, dist)` `vec_hits` via RRF.
+#[cfg(feature = "orion-mem")]
+pub fn retrieve_context_hybrid_with_resolved_vec(
+    store: &IndexStore,
+    query: RetrievalQueryCore,
+    max_results: usize,
+    lexical_ids: &[u32],
+    vec_hits: &[(u32, f32)],
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Option<RetrievalBundle> {
+    if max_results == 0 {
+        return None;
+    }
+
     let fused_ids = if lexical_ids.is_empty() {
-        crate::semantic::reciprocal_rank_fusion(&lexical_ids, &vec_hits, 60.0)
+        crate::semantic::reciprocal_rank_fusion(lexical_ids, vec_hits, 60.0)
     } else {
         let lex_set: std::collections::HashSet<u32> = lexical_ids.iter().copied().collect();
         let scoped_vec: Vec<(u32, f32)> = vec_hits
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(pid, _)| lex_set.contains(pid))
             .collect();
-        crate::semantic::reciprocal_rank_fusion(&lexical_ids, &scoped_vec, 60.0)
+        crate::semantic::reciprocal_rank_fusion(lexical_ids, &scoped_vec, 60.0)
     };
-    let mut by_id: std::collections::HashMap<u32, _> =
-        store
-            .candidates_matching(query.requested_depth as usize, None)
-            .into_iter()
-            .collect();
 
     let mut pairs = Vec::new();
     for pid in fused_ids {
-        if let Some(cand) = by_id.remove(&pid) {
+        if let Some(cand) = store.candidate_for_projection(pid, query.requested_depth as usize) {
             if cand.token_count == 0 || cand.token_count > query.max_token_budget {
                 continue;
             }
