@@ -741,7 +741,7 @@ impl OrionRouter {
         }
     }
 
-    /// Batch-deletes vectors from the router (`delete_batch` under `fs-store`).
+    /// Deletes `ids` from the router (`delete_batch` under `fs-store`).
     pub fn delete_batch(
         &mut self,
         ids: &[SemanticId],
@@ -770,6 +770,196 @@ impl OrionRouter {
                 Ok(())
             }
         }
+    }
+
+    /// Searches `Depth 0` centroids, resolves candidate `Depth 1` `(proj_id, embed_text)` pairs,
+    /// and re-ranks them via `embedder.embed_batch_into` + exact cosine similarity.
+    pub fn search_depth0_and_rerank<F>(
+        &self,
+        query_text: &str,
+        embedder: &dyn Embedder,
+        k_centroids: usize,
+        k_out: usize,
+        resolve_candidates: F,
+    ) -> Result<Vec<(u32, f32)>, SemanticError>
+    where
+        F: Fn(&[u64]) -> Vec<(u32, String)>,
+    {
+        if k_centroids == 0 || k_out == 0 {
+            return Ok(Vec::new());
+        }
+        let dim = embedder.dim();
+        let mut raw_q = vec![0.0f32; dim];
+        embedder.embed_into(query_text, &mut raw_q)?;
+        let centered_q = self.center_query_vec(&raw_q)?;
+        let centroid_hits =
+            self.search_kinds(&centered_q, k_centroids, &[SemanticKind::Fold])?;
+        if centroid_hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cids: Vec<u64> = centroid_hits.iter().map(|(sid, _)| sid.local_id()).collect();
+        let candidates = resolve_candidates(&cids);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let texts: Vec<&str> = candidates.iter().map(|(_, t)| t.as_str()).collect();
+        let mut flat = vec![0.0f32; texts.len() * dim];
+        embedder.embed_batch_into(&texts, &mut flat)?;
+
+        let mut scored: Vec<(u32, f32)> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, &(pid, _))| {
+                let cos = exact_cosine(&raw_q, &flat[i * dim..(i + 1) * dim]);
+                let dist = (2.0 * (1.0 - cos)).max(0.0).sqrt();
+                (pid, dist)
+            })
+            .collect();
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(k_out);
+        Ok(scored)
+    }
+
+    /// Incrementally replaces `Depth 0` clusters for a single `asset_id` using `delete_batch` +
+    /// `upsert_batch` with fresh monotonic `cluster_id`s (or `delete_batch(&old, true)` on empty).
+    pub fn sync_asset_depth0_batch(
+        &mut self,
+        asset_id: u64,
+        inputs: &[Depth1Input<'_>],
+        embedder: &dyn Embedder,
+    ) -> Result<(Vec<u64>, Vec<Depth0Cluster>), SemanticError> {
+        let old_ids = self
+            .clusters
+            .write()
+            .map_err(|_| SemanticError::ModelLoad("cluster lock poisoned".to_string()))?
+            .remove_asset(asset_id);
+        self.sync_asset_depth0_batch_with_old(asset_id, &old_ids, 0, inputs, embedder)
+    }
+
+    /// Same as `sync_asset_depth0_batch`, accepting pre-loaded `old_cluster_ids` and `min_next_cid`.
+    pub fn sync_asset_depth0_batch_with_old(
+        &mut self,
+        _asset_id: u64,
+        old_cluster_ids: &[u64],
+        min_next_cid: u64,
+        inputs: &[Depth1Input<'_>],
+        embedder: &dyn Embedder,
+    ) -> Result<(Vec<u64>, Vec<Depth0Cluster>), SemanticError> {
+        let old_sids: Vec<SemanticId> = old_cluster_ids
+            .iter()
+            .map(|&cid| SemanticId::new(SemanticKind::Fold, cid))
+            .collect();
+
+        if inputs.is_empty() {
+            self.delete_batch(&old_sids, true)?;
+            return Ok((old_cluster_ids.to_vec(), Vec::new()));
+        }
+
+        let start_cid = {
+            let mut guard = self
+                .clusters
+                .write()
+                .map_err(|_| SemanticError::ModelLoad("cluster lock poisoned".to_string()))?;
+            let max_old = old_cluster_ids.iter().copied().max().unwrap_or(0);
+            guard.next_cluster_id = guard
+                .next_cluster_id
+                .max(min_next_cid.saturating_add(1))
+                .max(max_old.saturating_add(1))
+                .max(1);
+            guard.next_cluster_id
+        };
+
+        let dim = embedder.dim();
+        let texts: Vec<&str> = inputs.iter().map(|i| i.embed_text).collect();
+        let mut flat = vec![0.0f32; texts.len() * dim];
+        embedder.embed_batch_into(&texts, &mut flat)?;
+
+        let mut indices: Vec<usize> = (0..inputs.len()).collect();
+        indices.sort_unstable_by_key(|&i| inputs[i].proj_id);
+        let k = indices.len();
+        let mut sum = vec![0.0f32; dim];
+        let mut total_w = 0.0f32;
+        for &idx in &indices {
+            let w = if inputs[idx].is_doc_commented {
+                2.5
+            } else if inputs[idx].is_boilerplate {
+                0.25
+            } else {
+                1.0
+            };
+            total_w += w;
+            let vec_slice = &flat[idx * dim..(idx + 1) * dim];
+            for (s, &v) in sum.iter_mut().zip(vec_slice.iter()) {
+                *s += w * v;
+            }
+        }
+        let s_norm: f32 = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let coherence = s_norm / total_w.max(1e-6);
+        let n_chunks = if k > 25 {
+            k.div_ceil(25).clamp(2, 4)
+        } else if k >= 2 && coherence < 0.65 {
+            2.min(k)
+        } else {
+            1
+        };
+
+        let mean_opt = self.corpus_mean();
+        let mut new_clusters = Vec::with_capacity(n_chunks);
+        let mut upsert_items = Vec::with_capacity(n_chunks);
+        let mut next_cid = start_cid;
+        let chunk_size = k.div_ceil(n_chunks);
+        for chunk in indices.chunks(chunk_size) {
+            let mut c_sum = vec![0.0f32; dim];
+            for &idx in chunk {
+                let w = if inputs[idx].is_doc_commented {
+                    2.5
+                } else if inputs[idx].is_boilerplate {
+                    0.25
+                } else {
+                    1.0
+                };
+                let vec_slice = &flat[idx * dim..(idx + 1) * dim];
+                for (s, &v) in c_sum.iter_mut().zip(vec_slice.iter()) {
+                    *s += w * v;
+                }
+            }
+            l2_normalize_slice_safe(&mut c_sum);
+            if let Some(ref mean) = mean_opt {
+                if mean.len() == dim {
+                    let centered: Vec<f32> = c_sum
+                        .iter()
+                        .zip(mean.iter())
+                        .map(|(&x, &m)| x - m)
+                        .collect();
+                    let norm: f32 = centered.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if norm >= 1e-6 && norm.is_finite() {
+                        let inv = 1.0 / norm;
+                        for (dst, &src) in c_sum.iter_mut().zip(centered.iter()) {
+                            *dst = src * inv;
+                        }
+                    }
+                }
+            }
+            let cluster = Depth0Cluster {
+                cluster_id: next_cid,
+                asset_id: inputs[chunk[0]].asset_id,
+                start_proj_id: inputs[chunk[0]].proj_id,
+                end_proj_id: inputs[chunk[chunk.len() - 1]].proj_id,
+            };
+            next_cid = next_cid.saturating_add(1);
+            new_clusters.push(cluster);
+            upsert_items.push((SemanticId::new(SemanticKind::Fold, cluster.cluster_id), c_sum));
+        }
+
+        if let Ok(mut guard) = self.clusters.write() {
+            for c in &new_clusters {
+                guard.insert(*c);
+            }
+        }
+        self.delete_batch(&old_sids, false)?;
+        self.upsert_batch(&upsert_items, true)?;
+        Ok((old_cluster_ids.to_vec(), new_clusters))
     }
 
     /// Returns the number of vectors currently indexed in an in-memory router.
@@ -1351,6 +1541,163 @@ mod tests {
             )
             .unwrap();
             assert_eq!(fs_router.delta_stats(), (0, 0));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn depth0_query_reranks_depth1_and_incremental_edit_uses_delete_upsert_batch() {
+        let embedder = FeatureHashEmbedder;
+        let labels_store: Vec<(u32, u64, &str)> = vec![
+            (1, 10, "slab_ops slab_cache_init"),
+            (2, 10, "slab_ops slab_cache_alloc"),
+            (3, 10, "slab_ops slab_cache_free"),
+            (4, 20, "net_rx net_rx_init"),
+            (5, 20, "net_rx net_rx_poll"),
+            (6, 20, "net_rx net_rx_close"),
+        ];
+        let inputs: Vec<super::Depth1Input<'_>> = labels_store
+            .iter()
+            .map(|&(pid, aid, txt)| super::Depth1Input {
+                proj_id: pid,
+                asset_id: aid,
+                embed_text: txt,
+                is_doc_commented: pid == 2 || pid == 5,
+                is_boilerplate: false,
+            })
+            .collect();
+        let built = super::build_depth0_centroids(&inputs, &embedder, 1).unwrap();
+        let mut router = super::OrionRouter::build_depth0(
+            None,
+            &built.clusters,
+            &[],
+            built.corpus_mean.clone(),
+            embedder.dim(),
+        )
+        .unwrap();
+
+        let resolve = |cids: &[u64]| -> Vec<(u32, String)> {
+            let cmap = router.cluster_map();
+            let mut out = Vec::new();
+            for cid in cids {
+                if let Some(c) = cmap.get(*cid) {
+                    for &(pid, aid, txt) in &labels_store {
+                        if aid == c.asset_id && pid >= c.start_proj_id && pid <= c.end_proj_id {
+                            out.push((pid, txt.to_string()));
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let hits = router
+            .search_depth0_and_rerank("slab_cache_alloc", &embedder, 4, 3, resolve)
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].0, 2, "expected Depth 1 rerank winner proj_id=2");
+
+        // Edit File A (asset 10) after File B (asset 20) -> fresh monotonic cluster_ids, no range bleed.
+        let edited_a = [super::Depth1Input {
+            proj_id: 7,
+            asset_id: 10,
+            embed_text: "slab_ops kmem_cache_reap",
+            is_doc_commented: true,
+            is_boilerplate: false,
+        }];
+        let (old_ids, new_clusters) = router
+            .sync_asset_depth0_batch(10, &edited_a, &embedder)
+            .unwrap();
+        assert!(!old_ids.is_empty());
+        assert_eq!(new_clusters.len(), 1);
+        assert!(new_clusters[0].cluster_id > 2);
+
+        let mut all_labels = labels_store.clone();
+        all_labels.push((7, 10, "slab_ops kmem_cache_reap"));
+        let all_ref = &all_labels;
+        let resolve_with_cmap = |cmap: super::ClusterMap| {
+            move |cids: &[u64]| -> Vec<(u32, String)> {
+                let mut out = Vec::new();
+                for cid in cids {
+                    if let Some(c) = cmap.get(*cid) {
+                        for &(pid, aid, txt) in all_ref {
+                            if aid == c.asset_id && pid >= c.start_proj_id && pid <= c.end_proj_id
+                            {
+                                out.push((pid, txt.to_string()));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        };
+        let hits_edited = router
+            .search_depth0_and_rerank(
+                "slab_ops kmem_cache_reap",
+                &embedder,
+                4,
+                3,
+                resolve_with_cmap(router.cluster_map()),
+            )
+            .unwrap();
+        assert_eq!(hits_edited[0].0, 7);
+
+        // Delete File A (empty inputs) -> delete_batch only, zero ghost hits.
+        let (del_ids, empty_new) = router.sync_asset_depth0_batch(10, &[], &embedder).unwrap();
+        assert_eq!(del_ids.len(), 1);
+        assert!(empty_new.is_empty());
+        let hits_deleted = router
+            .search_depth0_and_rerank(
+                "slab_ops kmem_cache_reap",
+                &embedder,
+                4,
+                3,
+                resolve_with_cmap(router.cluster_map()),
+            )
+            .unwrap();
+        assert!(
+            !hits_deleted.iter().any(|(pid, _)| *pid == 7 || *pid == 2),
+            "deleted File A must return zero ghost hits, got {:?}",
+            hits_deleted
+        );
+
+        #[cfg(feature = "fs-store")]
+        {
+            let dir = std::env::temp_dir().join("holix_tdd_m21_005_fs_rerank");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let vdb_path = dir.join("router.vdb");
+            let mut fs_router = super::OrionRouter::build_depth0(
+                Some(&vdb_path),
+                &built.clusters,
+                &[],
+                built.corpus_mean,
+                embedder.dim(),
+            )
+            .unwrap();
+            let fs_hits = fs_router
+                .search_depth0_and_rerank("net_rx_poll", &embedder, 4, 3, |cids| {
+                    let cmap = fs_router.cluster_map();
+                    let mut out = Vec::new();
+                    for cid in cids {
+                        if let Some(c) = cmap.get(*cid) {
+                            for &(pid, aid, txt) in &labels_store {
+                                if aid == c.asset_id
+                                    && pid >= c.start_proj_id
+                                    && pid <= c.end_proj_id
+                                {
+                                    out.push((pid, txt.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+                .unwrap();
+            assert_eq!(fs_hits[0].0, 5);
+            let _ = fs_router
+                .sync_asset_depth0_batch(10, &edited_a, &embedder)
+                .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

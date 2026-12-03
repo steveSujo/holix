@@ -228,13 +228,29 @@ fn main() {
                             );
                             let _ = model_cfg::write_pinned_manifest(&cli.db, &manifest);
                         }
-                        match sync_router_delta_with_embedder(
-                            &cli.db,
-                            &snap,
-                            &changed,
-                            &removed,
-                            embedder.as_ref(),
-                        ) {
+                        let vdb_path = cli
+                            .db
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."))
+                            .join("router.vdb");
+                        let sync_res = if !vdb_path.exists() {
+                            sync_router_from_snapshot_with_embedder(
+                                &cli.db,
+                                &snap,
+                                &[],
+                                true,
+                                embedder.as_ref(),
+                            )
+                        } else {
+                            sync_router_delta_with_embedder(
+                                &cli.db,
+                                &snap,
+                                &changed,
+                                &removed,
+                                embedder.as_ref(),
+                            )
+                        };
+                        match sync_res {
                             Ok((_, count)) => count,
                             Err(e) => {
                                 eprintln!("holix: failed to sync router.vdb: {e}");
@@ -803,13 +819,73 @@ pub(crate) fn sync_router_delta_with_embedder(
     removed_proj_ids: &[u32],
     embedder: &dyn holix_rs::semantic::Embedder,
 ) -> Result<(PathBuf, usize), String> {
-    use holix_rs::semantic::OrionRouter;
+    use holix_rs::persist::{
+        load_corpus_mean, load_depth0_clusters_for_asset, load_max_cluster_id,
+        replace_depth0_clusters_for_asset,
+    };
+    use holix_rs::semantic::{Depth1Input, OrionRouter};
 
     let vdb_path = db_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("router.vdb");
     let mut router = OrionRouter::open(&vdb_path).map_err(|e| e.to_string())?;
+    if let Ok(Some(mean)) = load_corpus_mean(db_path) {
+        router.set_depth0_metadata(Vec::new(), Some(mean));
+        let mut dirty_assets = std::collections::BTreeSet::new();
+        for &pid in changed_proj_ids {
+            if let Some(p) = snap.projections.get(&pid) {
+                dirty_assets.insert(p.asset_id);
+            }
+        }
+        let mut max_cid = load_max_cluster_id(db_path).unwrap_or(0);
+        let mut count = 0usize;
+        for aid in dirty_assets {
+            let old_clusters = load_depth0_clusters_for_asset(db_path, aid).unwrap_or_default();
+            let old_ids: Vec<u64> = old_clusters.iter().map(|c| c.cluster_id).collect();
+            let mut projs: Vec<_> = snap
+                .projections
+                .values()
+                .filter(|p| {
+                    p.asset_id == aid
+                        && !holix_core_verified::tokens::projection_is_only_opaque(&p.kinds)
+                })
+                .collect();
+            projs.sort_unstable_by_key(|p| p.id);
+            let texts: Vec<(u32, String, bool, bool)> = projs
+                .iter()
+                .map(|p| {
+                    (
+                        p.id,
+                        build_embed_text(snap, p),
+                        p.label.contains(" — "),
+                        p.label.starts_with("outline:"),
+                    )
+                })
+                .collect();
+            let inputs: Vec<Depth1Input<'_>> = texts
+                .iter()
+                .map(|(pid, txt, doc, bp)| Depth1Input {
+                    proj_id: *pid,
+                    asset_id: aid,
+                    embed_text: txt.as_str(),
+                    is_doc_commented: *doc,
+                    is_boilerplate: *bp,
+                })
+                .collect();
+            let (_, new_clusters) = router
+                .sync_asset_depth0_batch_with_old(aid, &old_ids, max_cid, &inputs, embedder)
+                .map_err(|e| e.to_string())?;
+            if let Some(m) = new_clusters.iter().map(|c| c.cluster_id).max() {
+                max_cid = max_cid.max(m);
+            }
+            replace_depth0_clusters_for_asset(db_path, aid, &new_clusters)
+                .map_err(|e| format!("{e:?}"))?;
+            count += new_clusters.len();
+        }
+        return Ok((vdb_path, count));
+    }
+
     let count = sync_router_delta_for_embedder(
         &mut router,
         snap,
@@ -845,7 +921,11 @@ pub(crate) fn sync_router_from_snapshot_with_embedder(
     clean: bool,
     embedder: &dyn holix_rs::semantic::Embedder,
 ) -> Result<(PathBuf, usize), String> {
-    use holix_rs::semantic::{OrionRouter, SemanticId, SemanticKind, VectorRouter};
+    use holix_rs::persist::save_depth0_metadata;
+    use holix_rs::semantic::{
+        build_depth0_centroids, Depth1Input, OrionRouter, SemanticId, SemanticKind, VectorRouter,
+    };
+
     let vdb_path = db_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -854,6 +934,67 @@ pub(crate) fn sync_router_from_snapshot_with_embedder(
         let _ = std::fs::remove_file(&vdb_path);
         let _ = std::fs::remove_file(format!("{}.delta", vdb_path.display()));
     }
+    if clean || !vdb_path.exists() {
+        let missing_callees: Vec<u32> = snap
+            .projections
+            .keys()
+            .copied()
+            .filter(|pid| !snap.projection_callees.contains_key(pid))
+            .collect();
+        let grouped_fallback = if missing_callees.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let counter = std::sync::atomic::AtomicUsize::new(0);
+            extract_calls_grouped_by_asset_with_counter(snap, &missing_callees, &counter)
+        };
+        let mut prepared: Vec<(u32, u64, String, bool, bool)> = Vec::new();
+        for (&pid, proj) in &snap.projections {
+            if holix_core_verified::tokens::projection_is_only_opaque(&proj.kinds) {
+                continue;
+            }
+            let embed_text = if let Some(persisted) = snap.projection_callees.get(&pid) {
+                let calls: Vec<String> = persisted
+                    .split_whitespace()
+                    .map(ToString::to_string)
+                    .collect();
+                build_embed_text_with_calls(snap, proj, &calls)
+            } else {
+                let calls = grouped_fallback.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                build_embed_text_with_calls(snap, proj, calls)
+            };
+            prepared.push((
+                pid,
+                proj.asset_id,
+                embed_text,
+                proj.label.contains(" — "),
+                proj.label.starts_with("outline:"),
+            ));
+        }
+        let inputs: Vec<Depth1Input<'_>> = prepared
+            .iter()
+            .map(|(pid, aid, txt, doc, bp)| Depth1Input {
+                proj_id: *pid,
+                asset_id: *aid,
+                embed_text: txt.as_str(),
+                is_doc_commented: *doc,
+                is_boilerplate: *bp,
+            })
+            .collect();
+        let built = build_depth0_centroids(&inputs, embedder, 1).map_err(|e| e.to_string())?;
+        let _router = OrionRouter::build_depth0(
+            Some(&vdb_path),
+            &built.clusters,
+            &[],
+            built.corpus_mean.clone(),
+            embedder.dim(),
+        )
+        .map_err(|e| e.to_string())?;
+        let clusters_only: Vec<_> = built.clusters.iter().map(|(c, _)| *c).collect();
+        save_depth0_metadata(db_path, &clusters_only, &built.corpus_mean)
+            .map_err(|e| format!("{e:?}"))?;
+        return Ok((vdb_path, clusters_only.len()));
+    }
+
     let mut router = OrionRouter::open(&vdb_path).map_err(|e| e.to_string())?;
     for &pid in removed_proj_ids {
         let _ = router.delete(SemanticId::new(SemanticKind::Fold, u64::from(pid)));

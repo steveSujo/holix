@@ -192,12 +192,30 @@ pub fn retrieve_context_hybrid_with_lexical(
         })
         .unwrap_or_default();
 
+    retrieve_context_hybrid_with_resolved_vec(store, query, max_results, lexical_ids, &vec_hits, required_tags)
+}
+
+/// Hybrid retrieval fusing `lexical_ids` and pre-resolved `(proj_id, dist)` `vec_hits` via RRF.
+#[cfg(feature = "orion-mem")]
+pub fn retrieve_context_hybrid_with_resolved_vec(
+    store: &IndexStore,
+    query: RetrievalQueryCore,
+    max_results: usize,
+    lexical_ids: &[u32],
+    vec_hits: &[(u32, f32)],
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Option<RetrievalBundle> {
+    if max_results == 0 {
+        return None;
+    }
+
     let fused_ids = if lexical_ids.is_empty() {
-        crate::semantic::reciprocal_rank_fusion(lexical_ids, &vec_hits, 60.0)
+        crate::semantic::reciprocal_rank_fusion(lexical_ids, vec_hits, 60.0)
     } else {
         let lex_set: std::collections::HashSet<u32> = lexical_ids.iter().copied().collect();
         let scoped_vec: Vec<(u32, f32)> = vec_hits
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(pid, _)| lex_set.contains(pid))
             .collect();
         crate::semantic::reciprocal_rank_fusion(lexical_ids, &scoped_vec, 60.0)

@@ -543,6 +543,11 @@ impl ServeCache {
         }
         let t0 = std::time::Instant::now();
         self.router = holix_rs::semantic::OrionRouter::open(&vdb_path).ok();
+        if let Some(ref router) = self.router {
+            if let Ok(Some(mean)) = holix_rs::persist::load_corpus_mean(db_path) {
+                router.set_depth0_metadata(Vec::new(), Some(mean));
+            }
+        }
         if holix_timing_enabled() {
             eprintln!(
                 "[holix-timing] open_router_ms={:.2}",
@@ -1288,6 +1293,9 @@ pub(crate) fn handle_federated_tool_call(
                             std::sync::Arc<dyn holix_rs::semantic::Embedder>,
                             usize,
                         )> = None;
+                        let mut resolved_depth0_vec_hits: Option<Vec<(u32, f32)>> = None;
+                        let mut depth1_to_rerank: Vec<u32> = Vec::new();
+                        let mut raw_q_vec: Option<Vec<f32>> = None;
                         if let Some(q_str) = q_opt {
                             if !any_lexical_hit || !lex_ids.is_empty() {
                                 repo.cache.refresh_router(&db_path);
@@ -1299,15 +1307,40 @@ pub(crate) fn handle_federated_tool_call(
                                     .filter(|_| embedder.dim() == router_dim)
                                 {
                                     if let Ok(q_vec) = embedder.embed(q_str) {
+                                        let q_search = router
+                                            .center_query_vec(&q_vec)
+                                            .unwrap_or_else(|_| q_vec.clone());
+                                        raw_q_vec = Some(q_vec);
                                         if let Ok(sem_hits) = router.search_kinds(
-                                            &q_vec,
+                                            &q_search,
                                             64,
                                             &[SemanticKind::Fold],
                                         ) {
-                                            for (sid, _) in sem_hits {
-                                                if let Ok(pid) = u32::try_from(sid.local_id()) {
+                                            let raw_cids: Vec<u64> =
+                                                sem_hits.iter().map(|(sid, _)| sid.local_id()).collect();
+                                            let clusters = holix_rs::persist::load_depth0_clusters_for_ids(
+                                                &db_path,
+                                                &raw_cids,
+                                            )
+                                            .unwrap_or_default();
+                                            if !clusters.is_empty() {
+                                                let d1_pids = holix_rs::persist::load_depth1_proj_ids_for_clusters(
+                                                    &db_path,
+                                                    &clusters,
+                                                )
+                                                .unwrap_or_default();
+                                                for &pid in &d1_pids {
                                                     if !candidate_ids.contains(&pid) {
                                                         candidate_ids.push(pid);
+                                                    }
+                                                }
+                                                depth1_to_rerank = d1_pids;
+                                            } else {
+                                                for (sid, _) in sem_hits {
+                                                    if let Ok(pid) = u32::try_from(sid.local_id()) {
+                                                        if !candidate_ids.contains(&pid) {
+                                                            candidate_ids.push(pid);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1329,11 +1362,62 @@ pub(crate) fn handle_federated_tool_call(
                             )
                             .map_err(|e| format!("{e:?}"))?
                         };
+                        if !depth1_to_rerank.is_empty() {
+                            if let (Some((embedder, _)), Some(qv)) =
+                                (active_router_embedder.as_ref(), raw_q_vec.as_ref())
+                            {
+                                let mut rerank_items: Vec<(u32, String)> = Vec::new();
+                                for &pid in &depth1_to_rerank {
+                                    if let Some(proj) = partial_snap.projections.get(&pid) {
+                                        rerank_items.push((
+                                            pid,
+                                            crate::build_embed_text(&partial_snap, proj),
+                                        ));
+                                    }
+                                }
+                                if !rerank_items.is_empty() {
+                                    let dim = embedder.dim();
+                                    let texts: Vec<&str> =
+                                        rerank_items.iter().map(|(_, t)| t.as_str()).collect();
+                                    let mut flat = vec![0.0f32; texts.len() * dim];
+                                    if embedder.embed_batch_into(&texts, &mut flat).is_ok() {
+                                        let mut scored: Vec<(u32, f32)> = rerank_items
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, &(pid, _))| {
+                                                let slice = &flat[i * dim..(i + 1) * dim];
+                                                let dot: f32 = qv
+                                                    .iter()
+                                                    .zip(slice.iter())
+                                                    .map(|(a, b)| a * b)
+                                                    .sum();
+                                                let dist = (2.0 * (1.0 - dot)).max(0.0).sqrt();
+                                                (pid, dist)
+                                            })
+                                            .collect();
+                                        scored.sort_by(|a, b| {
+                                            a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+                                        });
+                                        scored.truncate(64);
+                                        resolved_depth0_vec_hits = Some(scored);
+                                    }
+                                }
+                            }
+                        }
                         let (partial_store, _, _, _) =
                             partial_snap.restore().map_err(|e| format!("{e:?}"))?;
                         let bundle = if let Some(q_str) = q_opt {
                             if !any_lexical_hit || !lex_ids.is_empty() {
-                                if let (Some((embedder, _)), Some(router)) =
+                                if let Some(ref vec_hits) = resolved_depth0_vec_hits {
+                                    holix_rs::blackboard::retrieve_context_hybrid_with_resolved_vec(
+                                        &partial_store,
+                                        query_core,
+                                        64,
+                                        &lex_ids,
+                                        vec_hits,
+                                        &required_tags,
+                                    )
+                                } else if let (Some((embedder, _)), Some(router)) =
                                     (active_router_embedder.as_ref(), repo.cache.router.as_ref())
                                 {
                                     holix_rs::blackboard::retrieve_context_hybrid_with_lexical(
