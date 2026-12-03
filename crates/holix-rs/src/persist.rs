@@ -1256,6 +1256,164 @@ pub mod sqlite_db {
         read_snapshot_from_conn(&conn)
     }
 
+    /// Loads a single asset (matched by normalized relative/suffix URI) and optionally its
+    /// `projections` + `folded_layers` directly from SQLite for zero-restore `holix_hydrate`.
+    pub fn load_asset_for_hydrate_sqlite(
+        path: &Path,
+        rel_path: &str,
+        include_projections: bool,
+    ) -> Result<Option<IndexSnapshot>, PersistError> {
+        let Some(conn) = open_readonly_conn(path)? else {
+            return Ok(None);
+        };
+        let norm = rel_path
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        let has_mtime = has_column(&conn, "assets", "mtime_ms")?;
+        let has_locator = has_column(&conn, "assets", "locator")?;
+        let has_immutable = has_column(&conn, "assets", "immutable")?;
+        let has_tags = has_column(&conn, "assets", "tags_json")?;
+        let mtime_expr = if has_mtime { "mtime_ms" } else { "0" };
+        let loc_expr = if has_locator { "locator" } else { "NULL" };
+        let imm_expr = if has_immutable { "immutable" } else { "0" };
+        let tags_expr = if has_tags { "tags_json" } else { "'{}'" };
+
+        let suffix_pat = format!("%/{norm}");
+        let sql = format!(
+            "SELECT asset_id, uri, content_hash, payload_len, modality, {mtime_expr}, {loc_expr}, {imm_expr}, {tags_expr}
+             FROM assets
+             WHERE REPLACE(uri, '\\', '/') = ?1 OR REPLACE(uri, '\\', '/') LIKE ?2
+             ORDER BY CASE WHEN REPLACE(uri, '\\', '/') = ?1 THEN 0 ELSE 1 END, asset_id
+             LIMIT 1"
+        );
+        let row_opt = {
+            let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+            let mut rows = stmt
+                .query_map(params![norm, suffix_pat], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            match rows.next() {
+                Some(r) => Some(r.map_err(map_sql)?),
+                None => None,
+            }
+        };
+        let Some((aid, uri, hash_s, len_i, mod_s, mtime_i, locator, imm_i, tags_json)) = row_opt
+        else {
+            return Ok(None);
+        };
+        let asset_id = u64::try_from(aid)
+            .map_err(|_| PersistError::CorruptSchema("bad asset_id".into()))?;
+        let payload_len = u64::try_from(len_i)
+            .map_err(|_| PersistError::CorruptSchema("bad payload_len".into()))?;
+        let hash = u64::from_str_radix(&hash_s, 16)
+            .map_err(|_| PersistError::CorruptSchema("bad content_hash".into()))?;
+        let mtime_ms = u64::try_from(mtime_i).unwrap_or(0);
+        let immutable = imm_i != 0;
+        let tags = decode_tags_json(&tags_json)?;
+
+        let mut snap = IndexSnapshot::default();
+        snap.assets.insert(
+            asset_id,
+            (
+                AssetRecord {
+                    asset_id,
+                    uri,
+                    payload_len,
+                    modality: str_to_modality(&mod_s)?,
+                    mtime_ms,
+                    locator,
+                    immutable,
+                    tags,
+                },
+                hash,
+            ),
+        );
+
+        if include_projections {
+            let mut loaded_pids = Vec::new();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT proj_id, modality, extractor_id, coord, kinds, label
+                     FROM projections WHERE asset_id = ?1 ORDER BY proj_id",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(params![aid], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(map_sql)?;
+            for row in rows {
+                let (pid, mod_s, ext, coord_s, kinds_s, label) = row.map_err(map_sql)?;
+                let id = u32::try_from(pid)
+                    .map_err(|_| PersistError::CorruptSchema("bad proj_id".into()))?;
+                let extractor_id = u32::try_from(ext)
+                    .map_err(|_| PersistError::CorruptSchema("bad extractor_id".into()))?;
+                loaded_pids.push(id);
+                snap.projections.insert(
+                    id,
+                    FoldedProjection {
+                        id,
+                        asset_id,
+                        modality: str_to_modality(&mod_s)?,
+                        extractor_id,
+                        coord: decode_coord(&coord_s)?,
+                        layer_tokens: Vec::new(),
+                        kinds: decode_kinds(&kinds_s)?,
+                        label,
+                    },
+                );
+            }
+            if !loaded_pids.is_empty() {
+                let pid_list = loaded_pids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let layer_sql = format!(
+                    "SELECT proj_id, token_count FROM folded_layers WHERE proj_id IN ({pid_list}) ORDER BY proj_id, layer_idx"
+                );
+                let mut stmt = conn.prepare(&layer_sql).map_err(map_sql)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                    .map_err(map_sql)?;
+                for row in rows {
+                    let (pid, tok) = row.map_err(map_sql)?;
+                    let id = u32::try_from(pid)
+                        .map_err(|_| PersistError::CorruptSchema("bad proj_id".into()))?;
+                    let tok_u32 = u32::try_from(tok)
+                        .map_err(|_| PersistError::CorruptSchema("bad token_count".into()))?;
+                    if let Some(proj) = snap.projections.get_mut(&id) {
+                        proj.layer_tokens.push(tok_u32);
+                    }
+                }
+            }
+        }
+        Ok(Some(snap))
+    }
+
     /// Loads only `concept_nodes`, `upward_edges`, and `blackboard_entries` directly from SQLite.
     pub fn load_concepts_snapshot_sqlite(path: &Path) -> Result<IndexSnapshot, PersistError> {
         let Some(conn) = open_readonly_conn(path)? else {
@@ -2304,8 +2462,8 @@ pub mod sqlite_db {
 #[cfg(feature = "sqlite")]
 pub use sqlite_db::{
     annotations_for_asset_uri, insert_annotation, insert_blackboard_record,
-    list_semantic_edges_for, load_concepts_snapshot_sqlite, load_corpus_mean,
-    load_depth0_clusters_for_asset, load_depth0_clusters_for_ids,
+    list_semantic_edges_for, load_asset_for_hydrate_sqlite, load_concepts_snapshot_sqlite,
+    load_corpus_mean, load_depth0_clusters_for_asset, load_depth0_clusters_for_ids,
     load_depth1_proj_ids_for_clusters, load_max_cluster_id, load_partial_snapshot_for_discover,
     load_rerank_candidates_sqlite, query_blackboard_records, replace_depth0_clusters_for_asset,
     save_depth0_metadata, search_fts, update_blackboard_status, upsert_semantic_edge,

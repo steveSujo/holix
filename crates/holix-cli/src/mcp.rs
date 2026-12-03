@@ -832,6 +832,76 @@ fn resolve_asset_file_path(repo: &RepoRuntime, asset_uri: &str) -> PathBuf {
     }
 }
 
+fn hydrate_coord_from_asset(
+    repo_root: &Path,
+    asset: &holix_rs::store::AssetRecord,
+    expected_hash: Option<u64>,
+    coord: Coordinate,
+    discovery_mode: bool,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if !holix_core_verified::retrieval::allow_raw_hydration(discovery_mode) {
+        return Err(format!("{:?}", HydrateError::DiscoveryModeBlocked));
+    }
+    let file_path = {
+        let p = Path::new(&asset.uri);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let joined = repo_root.join(p);
+            if joined.exists() {
+                joined
+            } else {
+                p.to_path_buf()
+            }
+        }
+    };
+    let mut file =
+        File::open(&file_path).map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    let actual_len = file
+        .metadata()
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?
+        .len();
+    if actual_len != asset.payload_len {
+        return Err(format!("{:?}", HydrateError::StaleFileLength));
+    }
+    if let Some(expected_hash) = expected_hash {
+        let mut hasher = StreamingHash64::default();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if hasher.finish() != expected_hash {
+            return Err(format!("{:?}", HydrateError::StaleContentHash));
+        }
+    }
+    if let Coordinate::PdfRegion { page, .. } = coord {
+        let page_bytes = holix_rs::ingest::extract_pdf_page_text(&file_path, page)
+            .map_err(|e| format!("{e:?}"))?;
+        if page_bytes.len() as u64 > max_bytes {
+            return Err(format!("{:?}", HydrateError::SpanExceedsMaxBytes));
+        }
+        return Ok(page_bytes);
+    }
+    let (offset, len) = hydrate_span_bounds(coord, asset.payload_len, discovery_mode, max_bytes)
+        .map_err(|e| format!("{e:?}"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    let cap =
+        usize::try_from(len).map_err(|_| format!("{:?}", HydrateError::SpanExceedsMaxBytes))?;
+    let mut out = Vec::with_capacity(cap);
+    file.take(len)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
+    Ok(out)
+}
+
 fn hydrate_from_repo(
     repo: &RepoRuntime,
     proj_id: u32,
@@ -851,50 +921,15 @@ fn hydrate_from_repo(
         .store
         .asset(proj.asset_id)
         .ok_or_else(|| format!("{:?}", HydrateError::UnknownAsset))?;
-    let file_path = resolve_asset_file_path(repo, &asset.uri);
-    let mut file = File::open(&file_path).map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-    let actual_len = file
-        .metadata()
-        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?
-        .len();
-    if actual_len != asset.payload_len {
-        return Err(format!("{:?}", HydrateError::StaleFileLength));
-    }
-    if let Some(expected_hash) = repo.cache.snap.assets.get(&proj.asset_id).map(|(_, h)| *h) {
-        let mut hasher = StreamingHash64::default();
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        if hasher.finish() != expected_hash {
-            return Err(format!("{:?}", HydrateError::StaleContentHash));
-        }
-    }
-    if let Coordinate::PdfRegion { page, .. } = proj.coord {
-        let page_bytes = holix_rs::ingest::extract_pdf_page_text(&file_path, page)
-            .map_err(|e| format!("{e:?}"))?;
-        if page_bytes.len() as u64 > max_bytes {
-            return Err(format!("{:?}", HydrateError::SpanExceedsMaxBytes));
-        }
-        return Ok(page_bytes);
-    }
-    let (offset, len) =
-        hydrate_span_bounds(proj.coord, asset.payload_len, discovery_mode, max_bytes)
-            .map_err(|e| format!("{e:?}"))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-    let cap = usize::try_from(len).map_err(|_| format!("{:?}", HydrateError::SpanExceedsMaxBytes))?;
-    let mut out = Vec::with_capacity(cap);
-    file.take(len)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("{:?}", HydrateError::Io(e.to_string())))?;
-    Ok(out)
+    let expected_hash = repo.cache.snap.assets.get(&proj.asset_id).map(|(_, h)| *h);
+    hydrate_coord_from_asset(
+        &repo.root,
+        asset,
+        expected_hash,
+        proj.coord,
+        discovery_mode,
+        max_bytes,
+    )
 }
 
 struct TargetSelection {
@@ -1876,6 +1911,94 @@ pub(crate) fn handle_federated_tool_call(
 
             if let Some(uri) = &sel.parsed_ref {
                 let repo = repo_mut(fed, &uri.repo)?;
+                if !repo.cache.loaded {
+                    if let crate::uri::UriTarget::AssetPath { rel_path, anchor } = &uri.target {
+                        let byte_span_opt = match anchor {
+                            Some(crate::uri::Anchor::ByteSpan { start, end }) => {
+                                Some((*start, *end))
+                            }
+                            _ => None,
+                        };
+                        if let Ok(Some(partial_snap)) =
+                            holix_rs::persist::load_asset_for_hydrate_sqlite(
+                                &repo.db_path,
+                                rel_path,
+                                byte_span_opt.is_none(),
+                            )
+                        {
+                            if let Some((&_aid, (asset, expected_hash))) =
+                                partial_snap.assets.iter().next()
+                            {
+                                let is_dirty = if repo.alias == "local"
+                                    && !asset.immutable
+                                    && asset.locator.is_none()
+                                {
+                                    let file_path = resolve_asset_file_path(repo, &asset.uri);
+                                    let disk_mtime = crate::sync::file_mtime_ms(&file_path);
+                                    let disk_len = std::fs::metadata(&file_path)
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    disk_mtime != asset.mtime_ms || disk_len != asset.payload_len
+                                } else {
+                                    false
+                                };
+                                if !is_dirty {
+                                    if let Some((start, end)) = byte_span_opt {
+                                        let coord = Coordinate::TextRange {
+                                            start_char: start,
+                                            end_char: end.min(asset.payload_len),
+                                        };
+                                        let bytes = hydrate_coord_from_asset(
+                                            &repo.root,
+                                            asset,
+                                            Some(*expected_hash),
+                                            coord,
+                                            discovery_mode,
+                                            max_bytes,
+                                        )?;
+                                        return Ok(json!({
+                                            "proj_id": 0,
+                                            "repo": repo.alias,
+                                            "ref": uri.to_string(),
+                                            "reindexed": false,
+                                            "stale_anchor": false,
+                                            "byte_len": bytes.len(),
+                                            "text": String::from_utf8_lossy(&bytes),
+                                        }));
+                                    }
+                                    let (partial_store, _, _, _) =
+                                        partial_snap.restore().map_err(|e| format!("{e:?}"))?;
+                                    if let Ok(ResolvedTarget::Projection {
+                                        proj_id,
+                                        stale_anchor,
+                                        ..
+                                    }) = resolve_uri(uri, &partial_store, &partial_snap, None)
+                                    {
+                                        if let Some(proj) = partial_store.projection(proj_id) {
+                                            let bytes = hydrate_coord_from_asset(
+                                                &repo.root,
+                                                asset,
+                                                Some(*expected_hash),
+                                                proj.coord,
+                                                discovery_mode,
+                                                max_bytes,
+                                            )?;
+                                            return Ok(json!({
+                                                "proj_id": proj_id,
+                                                "repo": repo.alias,
+                                                "ref": uri.to_string(),
+                                                "reindexed": false,
+                                                "stale_anchor": stale_anchor,
+                                                "byte_len": bytes.len(),
+                                                "text": String::from_utf8_lossy(&bytes),
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 repo.ensure_loaded()?;
                 let resolved = resolve_uri(uri, &repo.cache.store, &repo.cache.snap, None)?;
                 let (mut proj_id, asset_id, mut stale_anchor) = match resolved {

@@ -2923,3 +2923,129 @@ fn discover_skips_depth0_unfold_on_fts_hit_and_bounds_fallback() {
     assert!(!stderr.contains("open_sqlite_ms="));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn hydrate_bypasses_ensure_loaded_for_byte_and_symbol_refs() {
+    use holix_rs::ingest::ingest_bytes;
+    use holix_rs::persist::{save_snapshot, IndexSnapshot};
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_tdd_m22_003_direct_hydrate");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+
+    let c_path = base.join("folio_ops.c");
+    let orig_src = "/* v1 */\nvoid folio_lock(void) { /* lock_v1 */ }\n";
+    std::fs::write(&c_path, orig_src).unwrap();
+
+    let mut snap = IndexSnapshot::default();
+    ingest_bytes(
+        &mut snap,
+        "folio_ops.c".to_string(),
+        None,
+        "c",
+        orig_src.as_bytes(),
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let disk_mtime = std::fs::metadata(&c_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    for (asset, _) in snap.assets.values_mut() {
+        asset.mtime_ms = disk_mtime;
+    }
+    let db_path = base.join(".holix/index.db");
+    save_snapshot(&db_path, &snap).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req_b = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_hydrate",
+            "arguments": { "ref": "holix://local/folio_ops.c#b:0-8", "discovery_mode": false }
+        }
+    });
+    let req_sym = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_hydrate",
+            "arguments": { "ref": "holix://local/folio_ops.c#folio_lock", "discovery_mode": false }
+        }
+    });
+
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .env("HOLIX_TIMING", "1")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req_b}").unwrap();
+        writeln!(stdin, "{req_sym}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let mut lines = stdout.lines();
+    let resp_b: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let pay_b: Value =
+        serde_json::from_str(resp_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_b["text"].as_str().unwrap().contains("/* v1 */"));
+    assert!(!pay_b["reindexed"].as_bool().unwrap());
+
+    let resp_sym: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let pay_sym: Value =
+        serde_json::from_str(resp_sym["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_sym["text"].as_str().unwrap().contains("lock_v1"));
+    assert!(!pay_sym["reindexed"].as_bool().unwrap());
+
+    assert!(
+        !stderr.contains("open_sqlite_ms="),
+        "clean holix_hydrate must bypass repo.ensure_loaded(); stderr: {stderr}"
+    );
+
+    // Dirty-file self-heal on #b: ref (and #sym ref) must still detect drift and reindex.
+    let edited_src = "/* v2_edited */\nvoid folio_lock(void) { /* lock_v2 */ }\n";
+    std::fs::write(&c_path, edited_src).unwrap();
+    let mut child2 = Command::new(bin)
+        .arg("serve")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child2.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req_b}").unwrap();
+        writeln!(stdin, "{req_sym}").unwrap();
+    }
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8(out2.stdout).unwrap();
+    let mut lines2 = stdout2.lines();
+    let resp_b2: Value = serde_json::from_str(lines2.next().unwrap()).unwrap();
+    let pay_b2: Value =
+        serde_json::from_str(resp_b2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_b2["reindexed"].as_bool().unwrap());
+    assert!(pay_b2["text"].as_str().unwrap().contains("/* v2_edited */"));
+
+    let resp_sym2: Value = serde_json::from_str(lines2.next().unwrap()).unwrap();
+    let pay_sym2: Value =
+        serde_json::from_str(resp_sym2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pay_sym2["text"].as_str().unwrap().contains("lock_v2"));
+    let _ = std::fs::remove_dir_all(&base);
+}
