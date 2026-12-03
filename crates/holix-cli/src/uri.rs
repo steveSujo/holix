@@ -609,6 +609,7 @@ mod tests {
         let snap = IndexSnapshot {
             assets,
             projections,
+            projection_callees: BTreeMap::new(),
             concept_nodes,
             edges: Vec::new(),
             blackboard: Vec::new(),

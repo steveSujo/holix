@@ -645,6 +645,7 @@ fn insert_captured_symbols(
             kinds: vec![TokenKind::Semantic],
             label,
         })?;
+        store.insert_projection_callees(proj_id, sym.calls.join(" "));
         ids.push(proj_id);
     }
     Ok(ids)
@@ -1143,6 +1144,9 @@ pub fn ingest_bytes_with_ids(
     for pid in proj_ids {
         if let Some(proj) = tmp_store.projection(pid) {
             snap.projections.insert(pid, proj.clone());
+        }
+        if let Some(callees) = tmp_store.projection_callees().get(&pid) {
+            snap.projection_callees.insert(pid, callees.clone());
         }
     }
     Ok(asset_id)

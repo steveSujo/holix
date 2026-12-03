@@ -145,12 +145,21 @@ pub struct IndexStore {
     projections: Vec<FoldedProjection>,
     proj_by_id: HashMap<u32, usize>,
     lexical_index: BTreeMap<String, Vec<u32>>,
+    projection_callees: BTreeMap<u32, String>,
 }
 
 impl IndexStore {
     /// Creates an empty `IndexStore`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn insert_projection_callees(&mut self, proj_id: u32, callees: String) {
+        self.projection_callees.insert(proj_id, callees);
+    }
+
+    pub fn projection_callees(&self) -> &BTreeMap<u32, String> {
+        &self.projection_callees
     }
 
     /// Registers an asset's metadata (`payload_len`, `modality`, `uri`) without storing raw bytes.

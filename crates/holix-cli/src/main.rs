@@ -628,51 +628,76 @@ pub(crate) fn format_embed_text(
     parts.join(" ")
 }
 
-fn extract_calls_for_projection(
+pub(crate) fn extract_calls_grouped_by_asset_with_counter(
     snap: &IndexSnapshot,
-    proj: &holix_rs::store::FoldedProjection,
-) -> Vec<String> {
-    if proj.label.starts_with("outline:") {
-        return Vec::new();
+    proj_ids: &[u32],
+    parse_count: &std::sync::atomic::AtomicUsize,
+) -> std::collections::HashMap<u32, Vec<String>> {
+    use holix_core_verified::coords::Coordinate;
+    use std::collections::HashMap;
+
+    let mut by_asset: HashMap<u64, Vec<(u32, usize, usize)>> = HashMap::new();
+    for &pid in proj_ids {
+        let Some(proj) = snap.projections.get(&pid) else {
+            continue;
+        };
+        if proj.label.starts_with("outline:") {
+            continue;
+        }
+        let Coordinate::TextRange {
+            start_char,
+            end_char,
+        } = proj.coord
+        else {
+            continue;
+        };
+        by_asset
+            .entry(proj.asset_id)
+            .or_default()
+            .push((pid, start_char as usize, end_char as usize));
     }
-    let holix_core_verified::coords::Coordinate::TextRange {
-        start_char,
-        end_char,
-    } = proj.coord
-    else {
-        return Vec::new();
-    };
-    let Some(asset) = snap.assets.get(&proj.asset_id) else {
-        return Vec::new();
-    };
-    let path = std::path::Path::new(&asset.0.uri);
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return Vec::new();
-    };
-    let Some(lang) = holix_rs::ast_queries::AstLang::from_extension(ext) else {
-        return Vec::new();
-    };
-    let Ok(src) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+
     thread_local! {
         static CLI_AST_CACHE: std::cell::RefCell<holix_rs::ast_queries::AstParserCache> =
             std::cell::RefCell::new(holix_rs::ast_queries::AstParserCache::new());
     }
-    let res = CLI_AST_CACHE.with(|cell| cell.borrow_mut().extract_captures(None, lang, &src));
-    let sb = start_char as usize;
-    let eb = end_char as usize;
-    res.symbols
-        .into_iter()
-        .find(|s| s.start_byte == sb && s.end_byte == eb)
-        .map(|s| s.calls)
-        .unwrap_or_default()
+
+    let mut out = HashMap::new();
+    for (asset_id, entries) in by_asset {
+        let Some(asset) = snap.assets.get(&asset_id) else {
+            continue;
+        };
+        let path = std::path::Path::new(&asset.0.uri);
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(lang) = holix_rs::ast_queries::AstLang::from_extension(ext) else {
+            continue;
+        };
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        parse_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut res =
+            CLI_AST_CACHE.with(|cell| cell.borrow_mut().extract_captures(None, lang, &src));
+        res.symbols
+            .sort_unstable_by_key(|s| (s.start_byte, s.end_byte));
+        for (pid, sb, eb) in entries {
+            if let Ok(idx) = res
+                .symbols
+                .binary_search_by_key(&(sb, eb), |s| (s.start_byte, s.end_byte))
+            {
+                out.insert(pid, res.symbols[idx].calls.clone());
+            }
+        }
+    }
+    out
 }
 
-/// Builds ephemeral embed text from `proj` and `snap` without mutating `proj.label`.
-pub(crate) fn build_embed_text(
+pub(crate) fn build_embed_text_with_calls(
     snap: &IndexSnapshot,
     proj: &holix_rs::store::FoldedProjection,
+    calls: &[String],
 ) -> String {
     if proj.label.starts_with("outline:") {
         return proj.label.clone();
@@ -694,13 +719,33 @@ pub(crate) fn build_embed_text(
         Some((p, s)) => (Some(p.trim()), s.trim()),
         None => (None, head),
     };
-    let calls = extract_calls_for_projection(snap, proj);
-    let formatted = format_embed_text(file_stem, parent_name, symbol_name, doc_text, &calls);
+    let formatted = format_embed_text(file_stem, parent_name, symbol_name, doc_text, calls);
     if formatted.is_empty() {
         proj.label.clone()
     } else {
         formatted
     }
+}
+
+/// Builds ephemeral embed text from `proj` and `snap` without mutating `proj.label`.
+pub(crate) fn build_embed_text(
+    snap: &IndexSnapshot,
+    proj: &holix_rs::store::FoldedProjection,
+) -> String {
+    if proj.label.starts_with("outline:") {
+        return proj.label.clone();
+    }
+    if let Some(persisted) = snap.projection_callees.get(&proj.id) {
+        let calls: Vec<String> = persisted
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        return build_embed_text_with_calls(snap, proj, &calls);
+    }
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let mut grouped = extract_calls_grouped_by_asset_with_counter(snap, &[proj.id], &counter);
+    let calls = grouped.remove(&proj.id).unwrap_or_default();
+    build_embed_text_with_calls(snap, proj, &calls)
 }
 
 pub(crate) fn sync_router_delta_for_embedder(
@@ -715,10 +760,30 @@ pub(crate) fn sync_router_delta_for_embedder(
     for &pid in removed_proj_ids {
         let _ = router.delete(SemanticId::new(SemanticKind::Fold, u64::from(pid)));
     }
+    let missing_callees: Vec<u32> = changed_proj_ids
+        .iter()
+        .copied()
+        .filter(|pid| !snap.projection_callees.contains_key(pid))
+        .collect();
+    let grouped_fallback = if missing_callees.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        extract_calls_grouped_by_asset_with_counter(snap, &missing_callees, &counter)
+    };
     let mut count = 0usize;
     for &pid in changed_proj_ids {
         if let Some(proj) = snap.projections.get(&pid) {
-            let embed_text = build_embed_text(snap, proj);
+            let embed_text = if let Some(persisted) = snap.projection_callees.get(&pid) {
+                let calls: Vec<String> = persisted
+                    .split_whitespace()
+                    .map(ToString::to_string)
+                    .collect();
+                build_embed_text_with_calls(snap, proj, &calls)
+            } else {
+                let calls = grouped_fallback.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                build_embed_text_with_calls(snap, proj, calls)
+            };
             if let Ok(vec) = embedder.embed(&embed_text) {
                 router
                     .upsert(SemanticId::new(SemanticKind::Fold, u64::from(pid)), &vec)
@@ -1216,5 +1281,80 @@ mod tests {
         let v1 = FeatureHashEmbedder.embed(&et_router).unwrap();
         let v2 = FeatureHashEmbedder.embed(&et_store).unwrap();
         assert_ne!(v1, v2, "vectors for OrionRouter::open and IndexStore::open must differ");
+    }
+
+    #[test]
+    fn sync_router_groups_by_asset_without_per_projection_reparse() {
+        let dir = std::env::temp_dir().join(format!(
+            "holix_m21_002_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_path = dir.join("slab_ops.c");
+        let mut src = String::new();
+        for i in 0..10 {
+            src.push_str(&format!(
+                "void helper_{i}(void) {{}}\nvoid fn_{i}(void) {{ helper_{i}(); }}\n"
+            ));
+        }
+        std::fs::write(&c_path, &src).unwrap();
+
+        let mut snap = IndexSnapshot::default();
+        holix_rs::ingest::ingest_bytes(
+            &mut snap,
+            c_path.to_string_lossy().to_string(),
+            None,
+            "c",
+            src.as_bytes(),
+            true,
+            std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(snap.projections.len() >= 10);
+
+        // 1) Persisted callees survive SQLite round-trip and avoid disk reads.
+        let db_path = dir.join("index.db");
+        holix_rs::persist::save_snapshot(&db_path, &snap).unwrap();
+        let loaded = holix_rs::persist::load_snapshot(&db_path).unwrap();
+        let fn_5 = loaded
+            .projections
+            .values()
+            .find(|p| p.label.starts_with("fn_5"))
+            .expect("fn_5 projection");
+        let fn_5_id = fn_5.id;
+        std::fs::remove_file(&c_path).unwrap();
+        let embed_no_disk = super::build_embed_text(&loaded, fn_5);
+        assert!(
+            embed_no_disk.contains("helper_5"),
+            "expected persisted callee helper_5 without disk read, got: {embed_no_disk}"
+        );
+
+        // 2) Legacy NULL callees fallback groups by asset_id and parses at most once per file.
+        std::fs::write(&c_path, &src).unwrap();
+        let mut legacy = loaded;
+        legacy.projection_callees.clear();
+        let changed: Vec<u32> = legacy.projections.keys().copied().collect();
+        let parses = std::sync::atomic::AtomicUsize::new(0);
+        let grouped = super::extract_calls_grouped_by_asset_with_counter(
+            &legacy,
+            &changed,
+            &parses,
+        );
+        assert_eq!(
+            parses.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "must parse each asset at most once across all its projections"
+        );
+        assert!(
+            grouped
+                .get(&fn_5_id)
+                .is_some_and(|calls| calls.iter().any(|c| c == "helper_5")),
+            "grouped parse must still recover helper_5"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

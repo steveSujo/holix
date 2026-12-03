@@ -99,6 +99,7 @@ impl From<StoreError> for PersistError {
 pub struct IndexSnapshot {
     pub assets: BTreeMap<u64, (AssetRecord, u64)>,
     pub projections: BTreeMap<u32, FoldedProjection>,
+    pub projection_callees: BTreeMap<u32, String>,
     pub concept_nodes: BTreeMap<u32, (ConceptNode, String)>,
     pub edges: Vec<(NodeRefCore, u32, EdgeRole)>,
     pub blackboard: Vec<BlackboardEntry>,
@@ -122,6 +123,7 @@ impl IndexSnapshot {
             .collect();
         for pid in &removed_proj_ids {
             self.projections.remove(pid);
+            self.projection_callees.remove(pid);
         }
         self.edges.retain(|(src, _, _)| match src {
             NodeRefCore::Projection { proj_id, .. } => !removed_proj_ids.contains(proj_id),
@@ -141,6 +143,9 @@ impl IndexSnapshot {
         for proj in self.projections.values() {
             max_proj_id = max_proj_id.max(proj.id);
             store.insert_projection(proj.clone())?;
+        }
+        for (&pid, callees) in &self.projection_callees {
+            store.insert_projection_callees(pid, callees.clone());
         }
 
         let mut lattice = ConceptLatticeIndex::new();
@@ -450,7 +455,8 @@ pub mod sqlite_db {
                  extractor_id INTEGER NOT NULL,
                  coord TEXT NOT NULL,
                  kinds TEXT NOT NULL,
-                 label TEXT NOT NULL DEFAULT ''
+                 label TEXT NOT NULL DEFAULT '',
+                 callees TEXT
              );
              CREATE TABLE IF NOT EXISTS folded_layers (
                  proj_id INTEGER NOT NULL REFERENCES projections(proj_id) ON DELETE CASCADE,
@@ -512,6 +518,18 @@ pub mod sqlite_db {
                  tags_json TEXT NOT NULL DEFAULT '{}',
                  created_at INTEGER NOT NULL DEFAULT 0
              );
+             CREATE TABLE IF NOT EXISTS depth0_clusters (
+                 cluster_id INTEGER PRIMARY KEY,
+                 asset_id INTEGER NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+                 start_proj_id INTEGER NOT NULL,
+                 end_proj_id INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_depth0_clusters_asset ON depth0_clusters(asset_id);
+             CREATE TABLE IF NOT EXISTS corpus_mean (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 dim INTEGER NOT NULL,
+                 mean_blob BLOB NOT NULL
+             );
              CREATE VIRTUAL TABLE IF NOT EXISTS annotations_fts USING fts5(
                  annotation_id UNINDEXED,
                  target_ref,
@@ -555,6 +573,10 @@ pub mod sqlite_db {
         );
         let _ = conn.execute(
             "ALTER TABLE projections ADD COLUMN label TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE projections ADD COLUMN callees TEXT",
             [],
         );
         let _ = conn.execute(
@@ -666,7 +688,7 @@ pub mod sqlite_db {
             }
             let mut stmt_ins_proj = tx
                 .prepare(
-                    "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds, label) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds, label, callees) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
                 .map_err(map_sql)?;
             let mut stmt_ins_fts = tx
@@ -700,6 +722,7 @@ pub mod sqlite_db {
                         encode_coord(proj.coord),
                         encode_kinds(&proj.kinds),
                         proj.label,
+                        snap.projection_callees.get(&proj.id).map(String::as_str),
                     ])
                     .map_err(map_sql)?;
                 let fts_label = super::split_identifier_fts_text(&proj.label);
@@ -767,7 +790,7 @@ pub mod sqlite_db {
                 .map(|(a, _)| a.uri.as_str())
                 .unwrap_or("");
             tx.execute(
-                "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds, label) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO projections (proj_id, asset_id, modality, extractor_id, coord, kinds, label, callees) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     i64::from(proj.id),
                     i64::try_from(proj.asset_id).map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
@@ -776,6 +799,7 @@ pub mod sqlite_db {
                     encode_coord(proj.coord),
                     encode_kinds(&proj.kinds),
                     proj.label,
+                    snap.projection_callees.get(&proj.id).map(String::as_str),
                 ],
             )
             .map_err(map_sql)?;
@@ -984,7 +1008,7 @@ pub mod sqlite_db {
 
         {
             let mut stmt = conn
-                .prepare("SELECT proj_id, asset_id, modality, extractor_id, coord, kinds, label FROM projections ORDER BY proj_id")
+                .prepare("SELECT proj_id, asset_id, modality, extractor_id, coord, kinds, label, callees FROM projections ORDER BY proj_id")
                 .map_err(map_sql)?;
             let rows = stmt
                 .query_map([], |row| {
@@ -996,11 +1020,12 @@ pub mod sqlite_db {
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 })
                 .map_err(map_sql)?;
             for row in rows {
-                let (pid, aid, mod_s, ext, coord_s, kinds_s, label) = row.map_err(map_sql)?;
+                let (pid, aid, mod_s, ext, coord_s, kinds_s, label, callees) = row.map_err(map_sql)?;
                 let id = u32::try_from(pid)
                     .map_err(|_| PersistError::CorruptSchema("bad proj_id".into()))?;
                 let asset_id = u64::try_from(aid)
@@ -1020,6 +1045,9 @@ pub mod sqlite_db {
                         label,
                     },
                 );
+                if let Some(c) = callees {
+                    snap.projection_callees.insert(id, c);
+                }
             }
         }
 

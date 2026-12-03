@@ -8,7 +8,7 @@ use holix_core_verified::store_compat::{
 };
 
 pub const CURRENT_FORMAT_EPOCH: u32 = 1;
-pub const CURRENT_SQLITE_SCHEMA_VER: u32 = 2;
+pub const CURRENT_SQLITE_SCHEMA_VER: u32 = 3;
 pub const CURRENT_SLICER_VER: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +242,22 @@ fn check_sqlite_integrity(db_path: &Path) -> bool {
 fn migrate_sqlite_in_place(db_path: &Path, target_schema_ver: u32) -> Result<(), StoreError> {
     let mut conn = rusqlite::Connection::open(db_path).map_err(|e| StoreError::Sql(e.to_string()))?;
     let tx = conn.transaction().map_err(|e| StoreError::Sql(e.to_string()))?;
+    let _ = tx.execute("ALTER TABLE projections ADD COLUMN callees TEXT", []);
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS depth0_clusters (
+             cluster_id INTEGER PRIMARY KEY,
+             asset_id INTEGER NOT NULL REFERENCES assets(asset_id) ON DELETE CASCADE,
+             start_proj_id INTEGER NOT NULL,
+             end_proj_id INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_depth0_clusters_asset ON depth0_clusters(asset_id);
+         CREATE TABLE IF NOT EXISTS corpus_mean (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             dim INTEGER NOT NULL,
+             mean_blob BLOB NOT NULL
+         );",
+    )
+    .map_err(|e| StoreError::Sql(e.to_string()))?;
     tx.execute_batch(&format!("PRAGMA user_version = {target_schema_ver};"))
         .map_err(|e| StoreError::Sql(e.to_string()))?;
     tx.commit().map_err(|e| StoreError::Sql(e.to_string()))

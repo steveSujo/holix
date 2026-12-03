@@ -27,6 +27,10 @@ use crate::uri::{
     ResolvedTarget, HolixUri,
 };
 
+fn holix_timing_enabled() -> bool {
+    std::env::var("HOLIX_TIMING").as_deref() == Ok("1")
+}
+
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     #[allow(dead_code)]
@@ -495,8 +499,15 @@ impl ServeCache {
         if self.loaded && self.stamp.as_ref() == Some(&current) {
             return Ok(());
         }
+        let t0 = std::time::Instant::now();
         let snap = load_or_default(db_path)?;
         let (store, lattice, _, _) = snap.restore().map_err(|e| format!("{e:?}"))?;
+        if holix_timing_enabled() {
+            eprintln!(
+                "[holix-timing] open_sqlite_ms={:.2}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         self.snap = snap;
         self.store = store;
         self.lattice = lattice;
@@ -530,7 +541,14 @@ impl ServeCache {
         if self.router.is_some() && self.router_stamp.as_ref() == Some(&current) {
             return;
         }
+        let t0 = std::time::Instant::now();
         self.router = holix_rs::semantic::OrionRouter::open(&vdb_path).ok();
+        if holix_timing_enabled() {
+            eprintln!(
+                "[holix-timing] open_router_ms={:.2}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         self.router_stamp = self.router.as_ref().map(|_| current);
     }
 
@@ -2499,7 +2517,15 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let tool_args = req.params.get("arguments").unwrap_or(&Value::Null);
-                match handle_federated_tool_call(&mut fed, tool_name, tool_args) {
+                let t0 = std::time::Instant::now();
+                let call_res = handle_federated_tool_call(&mut fed, tool_name, tool_args);
+                if holix_timing_enabled() {
+                    eprintln!(
+                        "[holix-timing] tool={tool_name} tool_call_ms={:.2}",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                match call_res {
                     Ok(val) => ok_resp(
                         id,
                         json!({
