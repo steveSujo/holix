@@ -581,6 +581,10 @@ pub mod sqlite_db {
             [],
         );
         let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_projections_asset_proj ON projections(asset_id, proj_id)",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE assets ADD COLUMN mtime_ms INTEGER NOT NULL DEFAULT 0",
             [],
         );
@@ -1144,12 +1148,75 @@ pub mod sqlite_db {
         Ok(max_id.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
     }
 
-    /// Resolves `cluster_ids` to `Depth 1` `proj_id`s scoped strictly by `asset_id`.
+    /// Lightweight projection metadata for two-stage `Depth 1` re-ranking without full snapshot restore.
+    #[derive(Debug, Clone)]
+    pub struct RerankCandidate {
+        pub proj_id: u32,
+        pub asset_id: u64,
+        pub label: String,
+        pub callees: Option<String>,
+        pub uri: String,
+    }
+
+    /// Loads only `(proj_id, asset_id, label, callees, uri)` for `proj_ids` (two-stage re-rank).
+    pub fn load_rerank_candidates_sqlite(
+        path: &Path,
+        proj_ids: &[u32],
+    ) -> Result<Vec<RerankCandidate>, PersistError> {
+        if proj_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = open_readonly_conn(path)? else {
+            return Ok(Vec::new());
+        };
+        let has_callees = has_column(&conn, "projections", "callees")?;
+        let callees_col = if has_callees { "p.callees" } else { "NULL" };
+        let id_list = proj_ids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT p.proj_id, p.asset_id, p.label, {callees_col}, a.uri
+             FROM projections p
+             JOIN assets a ON a.asset_id = p.asset_id
+             WHERE p.proj_id IN ({id_list})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::with_capacity(proj_ids.len());
+        for row in rows {
+            let (pid, aid, label, callees, uri) = row.map_err(map_sql)?;
+            if let (Ok(proj_id), Ok(asset_id)) = (u32::try_from(pid), u64::try_from(aid)) {
+                out.push(RerankCandidate {
+                    proj_id,
+                    asset_id,
+                    label,
+                    callees,
+                    uri,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves `cluster_ids` to `Depth 1` `proj_id`s scoped strictly by `asset_id` with per-cluster `LIMIT`.
     pub fn load_depth1_proj_ids_for_clusters(
         path: &Path,
         clusters: &[Depth0Cluster],
+        per_cluster_limit: usize,
     ) -> Result<Vec<u32>, PersistError> {
-        if clusters.is_empty() {
+        if clusters.is_empty() || per_cluster_limit == 0 {
             return Ok(Vec::new());
         }
         let Some(conn) = open_readonly_conn(path)? else {
@@ -1157,9 +1224,10 @@ pub mod sqlite_db {
         };
         let mut stmt = conn
             .prepare(
-                "SELECT proj_id FROM projections WHERE asset_id = ?1 AND proj_id BETWEEN ?2 AND ?3 ORDER BY proj_id",
+                "SELECT proj_id FROM projections WHERE asset_id = ?1 AND proj_id BETWEEN ?2 AND ?3 ORDER BY proj_id ASC LIMIT ?4",
             )
             .map_err(map_sql)?;
+        let lim = i64::try_from(per_cluster_limit).unwrap_or(32);
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for c in clusters {
@@ -1167,7 +1235,7 @@ pub mod sqlite_db {
             let sp = i64::from(c.start_proj_id);
             let ep = i64::from(c.end_proj_id);
             let rows = stmt
-                .query_map(params![aid, sp, ep], |row| row.get::<_, i64>(0))
+                .query_map(params![aid, sp, ep, lim], |row| row.get::<_, i64>(0))
                 .map_err(map_sql)?;
             for row in rows {
                 if let Ok(pid) = u32::try_from(row.map_err(map_sql)?) {
@@ -2239,9 +2307,9 @@ pub use sqlite_db::{
     list_semantic_edges_for, load_concepts_snapshot_sqlite, load_corpus_mean,
     load_depth0_clusters_for_asset, load_depth0_clusters_for_ids,
     load_depth1_proj_ids_for_clusters, load_max_cluster_id, load_partial_snapshot_for_discover,
-    query_blackboard_records, replace_depth0_clusters_for_asset, save_depth0_metadata, search_fts,
-    update_blackboard_status, upsert_semantic_edge, AnnotationRecord, FtsHit,
-    SemanticBlackboardRecord, SemanticEdge,
+    load_rerank_candidates_sqlite, query_blackboard_records, replace_depth0_clusters_for_asset,
+    save_depth0_metadata, search_fts, update_blackboard_status, upsert_semantic_edge,
+    AnnotationRecord, FtsHit, RerankCandidate, SemanticBlackboardRecord, SemanticEdge,
 };
 
 /// Saves `IndexSnapshot` to `path` (using SQLite when `sqlite` feature is active).

@@ -2783,3 +2783,143 @@ fn discover_queries_sqlite_directly_without_full_restore_or_stat() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn discover_skips_depth0_unfold_on_fts_hit_and_bounds_fallback() {
+    use holix_rs::ingest::ingest_bytes;
+    use holix_rs::persist::{
+        load_depth1_proj_ids_for_clusters, load_snapshot_readonly, save_depth0_metadata,
+        save_snapshot, IndexSnapshot,
+    };
+    use holix_rs::semantic::{Embedder, FeatureHashEmbedder, OrionRouter};
+    use holix_rs::store::Depth0Cluster;
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_tdd_m22_002_bounded_unfold");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+
+    let mut snap = IndexSnapshot::default();
+    let mut header_src = String::new();
+    for i in 0..120 {
+        header_src.push_str(&format!("static inline int mega_fn_{i:03}(void) {{ return {i}; }}\n"));
+    }
+    let header_path = base.join("mega_header.h");
+    std::fs::write(&header_path, &header_src).unwrap();
+    ingest_bytes(
+        &mut snap,
+        header_path.to_string_lossy().to_string(),
+        None,
+        "h",
+        header_src.as_bytes(),
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+
+    let driver_path = base.join("driver.c");
+    let driver_src = "int nvme_probe_queue(void) { return 0; }\n";
+    std::fs::write(&driver_path, driver_src).unwrap();
+    ingest_bytes(
+        &mut snap,
+        driver_path.to_string_lossy().to_string(),
+        None,
+        "c",
+        driver_src.as_bytes(),
+        false,
+        BTreeMap::new(),
+    )
+    .unwrap();
+
+    let db_path = base.join(".holix/index.db");
+    save_snapshot(&db_path, &snap).unwrap();
+
+    // Simulate a legacy v2.2.0 mega-cluster on mega_header.h + a small cluster on driver.c.
+    let header_aid = snap
+        .assets
+        .iter()
+        .find(|(_, (a, _))| a.uri.ends_with("mega_header.h"))
+        .map(|(id, _)| *id)
+        .unwrap();
+    let driver_aid = snap
+        .assets
+        .iter()
+        .find(|(_, (a, _))| a.uri.ends_with("driver.c"))
+        .map(|(id, _)| *id)
+        .unwrap();
+    let h_pids: Vec<u32> = snap
+        .projections
+        .values()
+        .filter(|p| p.asset_id == header_aid)
+        .map(|p| p.id)
+        .collect();
+    let d_pids: Vec<u32> = snap
+        .projections
+        .values()
+        .filter(|p| p.asset_id == driver_aid)
+        .map(|p| p.id)
+        .collect();
+    let c1 = Depth0Cluster {
+        cluster_id: 1,
+        asset_id: header_aid,
+        start_proj_id: *h_pids.iter().min().unwrap(),
+        end_proj_id: *h_pids.iter().max().unwrap(),
+    };
+    let c2 = Depth0Cluster {
+        cluster_id: 2,
+        asset_id: driver_aid,
+        start_proj_id: *d_pids.iter().min().unwrap(),
+        end_proj_id: *d_pids.iter().max().unwrap(),
+    };
+    let embedder = FeatureHashEmbedder;
+    let v1 = embedder.embed("mega_header mega_fn_000").unwrap();
+    let v2 = embedder.embed("driver nvme_probe_queue").unwrap();
+    let vdb_path = base.join(".holix/router.vdb");
+    let _ = OrionRouter::build_depth0(
+        Some(&vdb_path),
+        &[(c1, v1), (c2, v2)],
+        &[],
+        vec![0.0; embedder.dim()],
+        embedder.dim(),
+    )
+    .unwrap();
+    save_depth0_metadata(&db_path, &[c1, c2], &vec![0.0; embedder.dim()]).unwrap();
+
+    // Per-cluster quota (32) must cap c1 at 32 while still returning c2's projections (no starvation).
+    let unfolded = load_depth1_proj_ids_for_clusters(&db_path, &[c1, c2], 32).unwrap();
+    let c1_count = unfolded.iter().filter(|pid| h_pids.contains(pid)).count();
+    let c2_count = unfolded.iter().filter(|pid| d_pids.contains(pid)).count();
+    assert_eq!(c1_count, 32);
+    assert!(c2_count >= 1);
+
+    // Read-only open must succeed without SQLITE_READONLY.
+    let ro_snap = load_snapshot_readonly(&db_path).unwrap();
+    assert_eq!(ro_snap.projections.len(), snap.projections.len());
+
+    // Live MCP FTS5 hit + zero-open_sqlite_ms check.
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_discover",
+            "arguments": { "query": "nvme_probe_queue", "max_token_budget": 256 }
+        }
+    });
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .env("HOLIX_TIMING", "1")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{req}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("open_sqlite_ms="));
+    let _ = std::fs::remove_dir_all(&base);
+}

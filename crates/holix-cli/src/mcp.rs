@@ -31,6 +31,35 @@ fn holix_timing_enabled() -> bool {
     std::env::var("HOLIX_TIMING").as_deref() == Ok("1")
 }
 
+fn format_candidate_embed_text(uri: &str, label: &str, callees: Option<&str>) -> String {
+    if label.starts_with("outline:") {
+        return label.to_string();
+    }
+    let file_stem = Path::new(uri)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let (head, doc_text) = match label.split_once(" — ") {
+        Some((h, d)) => (h.trim(), Some(d.trim())),
+        None => (label.trim(), None),
+    };
+    let (parent_name, symbol_name) = match head.split_once("::") {
+        Some((p, s)) => (Some(p.trim()), s.trim()),
+        None => (None, head),
+    };
+    let calls: Vec<String> = callees
+        .unwrap_or("")
+        .split_whitespace()
+        .map(ToString::to_string)
+        .collect();
+    let formatted = crate::format_embed_text(file_stem, parent_name, symbol_name, doc_text, &calls);
+    if formatted.is_empty() {
+        label.to_string()
+    } else {
+        formatted
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     #[allow(dead_code)]
@@ -1294,7 +1323,7 @@ pub(crate) fn handle_federated_tool_call(
                             usize,
                         )> = None;
                         let mut resolved_depth0_vec_hits: Option<Vec<(u32, f32)>> = None;
-                        let mut depth1_to_rerank: Vec<u32> = Vec::new();
+                        let mut lex_rerank_only = false;
                         let mut raw_q_vec: Option<Vec<f32>> = None;
                         if let Some(q_str) = q_opt {
                             if !any_lexical_hit || !lex_ids.is_empty() {
@@ -1306,14 +1335,18 @@ pub(crate) fn handle_federated_tool_call(
                                     .as_ref()
                                     .filter(|_| embedder.dim() == router_dim)
                                 {
-                                    if let Ok(q_vec) = embedder.embed(q_str) {
+                                    if !lex_ids.is_empty() {
+                                        // FTS5 already matched: skip Depth 0 unfold and re-rank lex_ids (<= 64) only.
+                                        raw_q_vec = embedder.embed(q_str).ok();
+                                        lex_rerank_only = true;
+                                    } else if let Ok(q_vec) = embedder.embed(q_str) {
                                         let q_search = router
                                             .center_query_vec(&q_vec)
                                             .unwrap_or_else(|_| q_vec.clone());
                                         raw_q_vec = Some(q_vec);
                                         if let Ok(sem_hits) = router.search_kinds(
                                             &q_search,
-                                            64,
+                                            16,
                                             &[SemanticKind::Fold],
                                         ) {
                                             let raw_cids: Vec<u64> =
@@ -1324,21 +1357,75 @@ pub(crate) fn handle_federated_tool_call(
                                             )
                                             .unwrap_or_default();
                                             if !clusters.is_empty() {
+                                                // Two-stage fallback: <= 16 clusters x 32/cluster = <= 512 candidates.
                                                 let d1_pids = holix_rs::persist::load_depth1_proj_ids_for_clusters(
                                                     &db_path,
                                                     &clusters,
+                                                    32,
                                                 )
                                                 .unwrap_or_default();
-                                                for &pid in &d1_pids {
-                                                    if !candidate_ids.contains(&pid) {
-                                                        candidate_ids.push(pid);
+                                                let cands = holix_rs::persist::load_rerank_candidates_sqlite(
+                                                    &db_path,
+                                                    &d1_pids,
+                                                )
+                                                .unwrap_or_default();
+                                                if !cands.is_empty() {
+                                                    let rerank_items: Vec<(u32, String)> = cands
+                                                        .iter()
+                                                        .map(|c| {
+                                                            let txt = format_candidate_embed_text(
+                                                                &c.uri,
+                                                                &c.label,
+                                                                c.callees.as_deref(),
+                                                            );
+                                                            (c.proj_id, txt)
+                                                        })
+                                                        .collect();
+                                                    let dim = embedder.dim();
+                                                    let texts: Vec<&str> = rerank_items
+                                                        .iter()
+                                                        .map(|(_, t)| t.as_str())
+                                                        .collect();
+                                                    let mut flat = vec![0.0f32; texts.len() * dim];
+                                                    if let (Some(qv), Ok(())) = (
+                                                        raw_q_vec.as_ref(),
+                                                        embedder.embed_batch_into(&texts, &mut flat),
+                                                    ) {
+                                                        let mut scored: Vec<(u32, f32)> = rerank_items
+                                                            .iter()
+                                                            .enumerate()
+                                                            .map(|(i, &(pid, _))| {
+                                                                let slice = &flat[i * dim..(i + 1) * dim];
+                                                                let dot: f32 = qv
+                                                                    .iter()
+                                                                    .zip(slice.iter())
+                                                                    .map(|(a, b)| a * b)
+                                                                    .sum();
+                                                                let dist = (2.0 * (1.0 - dot)).max(0.0).sqrt();
+                                                                (pid, dist)
+                                                            })
+                                                            .collect();
+                                                        scored.sort_by(|a, b| {
+                                                            a.1.total_cmp(&b.1)
+                                                                .then_with(|| a.0.cmp(&b.0))
+                                                        });
+                                                        scored.truncate(64);
+                                                        let mut seen_cand: std::collections::HashSet<u32> =
+                                                            candidate_ids.iter().copied().collect();
+                                                        for &(pid, _) in &scored {
+                                                            if seen_cand.insert(pid) {
+                                                                candidate_ids.push(pid);
+                                                            }
+                                                        }
+                                                        resolved_depth0_vec_hits = Some(scored);
                                                     }
                                                 }
-                                                depth1_to_rerank = d1_pids;
                                             } else {
+                                                let mut seen_cand: std::collections::HashSet<u32> =
+                                                    candidate_ids.iter().copied().collect();
                                                 for (sid, _) in sem_hits {
                                                     if let Ok(pid) = u32::try_from(sid.local_id()) {
-                                                        if !candidate_ids.contains(&pid) {
+                                                        if seen_cand.insert(pid) {
                                                             candidate_ids.push(pid);
                                                         }
                                                     }
@@ -1362,12 +1449,12 @@ pub(crate) fn handle_federated_tool_call(
                             )
                             .map_err(|e| format!("{e:?}"))?
                         };
-                        if !depth1_to_rerank.is_empty() {
+                        if lex_rerank_only {
                             if let (Some((embedder, _)), Some(qv)) =
                                 (active_router_embedder.as_ref(), raw_q_vec.as_ref())
                             {
                                 let mut rerank_items: Vec<(u32, String)> = Vec::new();
-                                for &pid in &depth1_to_rerank {
+                                for &pid in &lex_ids {
                                     if let Some(proj) = partial_snap.projections.get(&pid) {
                                         rerank_items.push((
                                             pid,
@@ -1398,7 +1485,6 @@ pub(crate) fn handle_federated_tool_call(
                                         scored.sort_by(|a, b| {
                                             a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
                                         });
-                                        scored.truncate(64);
                                         resolved_depth0_vec_hits = Some(scored);
                                     }
                                 }
