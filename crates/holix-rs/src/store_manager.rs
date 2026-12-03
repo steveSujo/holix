@@ -10,6 +10,7 @@ use holix_core_verified::store_compat::{
 pub const CURRENT_FORMAT_EPOCH: u32 = 1;
 pub const CURRENT_SQLITE_SCHEMA_VER: u32 = 3;
 pub const CURRENT_SLICER_VER: u32 = 1;
+pub const CURRENT_ROUTER_VER: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -38,6 +39,7 @@ pub struct StoreManifest {
     pub format_epoch: u32,
     pub sqlite_schema_ver: u32,
     pub slicer_ver: u32,
+    pub router_ver: u32,
     pub embedder_id: String,
     pub embedder_dim: usize,
     pub immutable_sealed: bool,
@@ -50,6 +52,7 @@ impl StoreManifest {
             format_epoch: CURRENT_FORMAT_EPOCH,
             sqlite_schema_ver: CURRENT_SQLITE_SCHEMA_VER,
             slicer_ver: CURRENT_SLICER_VER,
+            router_ver: CURRENT_ROUTER_VER,
             embedder_id: embedder_id.to_string(),
             embedder_dim,
             immutable_sealed: false,
@@ -60,10 +63,11 @@ impl StoreManifest {
     pub fn to_json(&self) -> String {
         let escaped_id = self.embedder_id.replace('\\', "\\\\").replace('"', "\\\"");
         format!(
-            "{{\n  \"format_epoch\": {},\n  \"sqlite_schema_ver\": {},\n  \"slicer_ver\": {},\n  \"embedder_id\": \"{}\",\n  \"embedder_dim\": {},\n  \"immutable_sealed\": {},\n  \"complete\": {}\n}}\n",
+            "{{\n  \"format_epoch\": {},\n  \"sqlite_schema_ver\": {},\n  \"slicer_ver\": {},\n  \"router_ver\": {},\n  \"embedder_id\": \"{}\",\n  \"embedder_dim\": {},\n  \"immutable_sealed\": {},\n  \"complete\": {}\n}}\n",
             self.format_epoch,
             self.sqlite_schema_ver,
             self.slicer_ver,
+            self.router_ver,
             escaped_id,
             self.embedder_dim,
             self.immutable_sealed,
@@ -75,6 +79,7 @@ impl StoreManifest {
         let format_epoch = parse_json_u32(raw, "format_epoch")?;
         let sqlite_schema_ver = parse_json_u32(raw, "sqlite_schema_ver")?;
         let slicer_ver = parse_json_u32(raw, "slicer_ver")?;
+        let router_ver = parse_json_u32(raw, "router_ver").unwrap_or(1);
         let embedder_id = parse_json_str(raw, "embedder_id")?;
         let embedder_dim = parse_json_u32(raw, "embedder_dim")? as usize;
         let immutable_sealed = parse_json_bool(raw, "immutable_sealed").unwrap_or(false);
@@ -83,6 +88,7 @@ impl StoreManifest {
             format_epoch,
             sqlite_schema_ver,
             slicer_ver,
+            router_ver,
             embedder_id,
             embedder_dim,
             immutable_sealed,
@@ -346,18 +352,22 @@ pub fn open_or_init(
                         if check_sqlite_integrity(&db_path)
                             && validate_orion_header_if_exists(&vdb_path)
                         {
-                            let r_act = router_compat_decision(
+                            let mut r_act = router_compat_decision(
                                 embedder_id_hash(&manifest.embedder_id),
                                 embedder_id_hash(embedder_id),
                                 manifest.embedder_dim as u32,
                                 embedder_dim as u32,
                                 true,
                             );
+                            if manifest.router_ver < CURRENT_ROUTER_VER {
+                                r_act = RouterAction::RebuildRouterOnly;
+                            }
                             if r_act == RouterAction::RebuildRouterOnly {
                                 let _ = fs::remove_file(&vdb_path);
                                 let _ = fs::remove_file(format!("{}.delta", vdb_path.display()));
                                 manifest.embedder_id = embedder_id.to_string();
                                 manifest.embedder_dim = embedder_dim;
+                                manifest.router_ver = CURRENT_ROUTER_VER;
                                 fs::write(&manifest_path, manifest.to_json())
                                     .map_err(|e| StoreError::Io(e.to_string()))?;
                             }
@@ -377,18 +387,22 @@ pub fn open_or_init(
                             && migrate_sqlite_in_place(&db_path, CURRENT_SQLITE_SCHEMA_VER).is_ok()
                         {
                             manifest.sqlite_schema_ver = CURRENT_SQLITE_SCHEMA_VER;
-                            let r_act = router_compat_decision(
+                            let mut r_act = router_compat_decision(
                                 embedder_id_hash(&manifest.embedder_id),
                                 embedder_id_hash(embedder_id),
                                 manifest.embedder_dim as u32,
                                 embedder_dim as u32,
                                 validate_orion_header_if_exists(&vdb_path),
                             );
+                            if manifest.router_ver < CURRENT_ROUTER_VER {
+                                r_act = RouterAction::RebuildRouterOnly;
+                            }
                             if r_act == RouterAction::RebuildRouterOnly {
                                 let _ = fs::remove_file(&vdb_path);
                                 let _ = fs::remove_file(format!("{}.delta", vdb_path.display()));
                                 manifest.embedder_id = embedder_id.to_string();
                                 manifest.embedder_dim = embedder_dim;
+                                manifest.router_ver = CURRENT_ROUTER_VER;
                             }
                             fs::write(&manifest_path, manifest.to_json())
                                 .map_err(|e| StoreError::Io(e.to_string()))?;

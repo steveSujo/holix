@@ -1,9 +1,10 @@
 //! Optional `orion-vdb` semantic routing, bit-packed `SemanticId`, and Hybrid RRF.
 
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+
+use crate::store::Depth0Cluster;
 
 #[cfg(feature = "fs-store")]
 use orion::database::{CompactionPolicy, VdbOpenOptions, VectorDatabase};
@@ -333,13 +334,223 @@ enum OrionRouterInner {
     Fs(RwLock<VectorDatabase>),
 }
 
-/// Dual-mode `orion-vdb` 0.4.0 vector router (`InMemory` for zero-FS/`wasm32`, `Fs` for `memmap2`).
-pub struct OrionRouter(OrionRouterInner);
+/// In-memory `Depth 0` cluster range map (mirrors SQLite `depth0_clusters` for zero-FS/`orion-mem`).
+#[derive(Debug, Clone, Default)]
+pub struct ClusterMap {
+    pub clusters: HashMap<u64, Depth0Cluster>,
+    pub by_asset: HashMap<u64, Vec<u64>>,
+    pub next_cluster_id: u64,
+}
+
+impl ClusterMap {
+    pub fn insert(&mut self, cluster: Depth0Cluster) {
+        self.next_cluster_id = self.next_cluster_id.max(cluster.cluster_id.saturating_add(1));
+        self.by_asset
+            .entry(cluster.asset_id)
+            .or_default()
+            .push(cluster.cluster_id);
+        self.clusters.insert(cluster.cluster_id, cluster);
+    }
+
+    pub fn remove_asset(&mut self, asset_id: u64) -> Vec<u64> {
+        let removed = self.by_asset.remove(&asset_id).unwrap_or_default();
+        for cid in &removed {
+            self.clusters.remove(cid);
+        }
+        removed
+    }
+
+    pub fn get(&self, cluster_id: u64) -> Option<&Depth0Cluster> {
+        self.clusters.get(&cluster_id)
+    }
+
+    pub fn alloc_cluster_id(&mut self) -> u64 {
+        if self.next_cluster_id == 0 {
+            self.next_cluster_id = 1;
+        }
+        let id = self.next_cluster_id;
+        self.next_cluster_id = self.next_cluster_id.saturating_add(1);
+        id
+    }
+}
+
+/// Non-opaque `Depth 1` symbol input used to fold `Depth 0` centroids.
+#[derive(Debug, Clone)]
+pub struct Depth1Input<'a> {
+    pub proj_id: u32,
+    pub asset_id: u64,
+    pub embed_text: &'a str,
+    pub is_doc_commented: bool,
+    pub is_boilerplate: bool,
+}
+
+/// Output of `build_depth0_centroids`.
+#[derive(Debug, Clone, Default)]
+pub struct Depth0BuildOutput {
+    pub clusters: Vec<(Depth0Cluster, Vec<f32>)>,
+    pub corpus_mean: Vec<f32>,
+}
+
+fn l2_normalize_slice_safe(buf: &mut [f32]) -> f32 {
+    let norm_sq: f32 = buf.iter().map(|v| v * v).sum();
+    let norm = norm_sq.sqrt();
+    if norm > 1e-6 && norm.is_finite() {
+        let inv = 1.0 / norm;
+        for v in buf.iter_mut() {
+            *v *= inv;
+        }
+    }
+    norm
+}
+
+/// Builds weighted `Depth 0` centroids from `Depth 1` inputs with spherical coherence splitting
+/// (`R < 0.65 || k > 25`), `corpus_mean` centering, and a `norm < 1e-6` uncentered fallback.
+pub fn build_depth0_centroids(
+    inputs: &[Depth1Input<'_>],
+    embedder: &dyn Embedder,
+    start_cluster_id: u64,
+) -> Result<Depth0BuildOutput, SemanticError> {
+    if inputs.is_empty() {
+        return Ok(Depth0BuildOutput::default());
+    }
+    let dim = embedder.dim();
+    let texts: Vec<&str> = inputs.iter().map(|i| i.embed_text).collect();
+    let mut flat_vecs = vec![0.0f32; texts.len() * dim];
+    embedder.embed_batch_into(&texts, &mut flat_vecs)?;
+
+    let mut by_asset: std::collections::BTreeMap<u64, Vec<usize>> = std::collections::BTreeMap::new();
+    for (idx, item) in inputs.iter().enumerate() {
+        by_asset.entry(item.asset_id).or_default().push(idx);
+    }
+
+    let mut next_cid = start_cluster_id.max(1);
+    let mut raw_clusters: Vec<(Depth0Cluster, Vec<f32>)> = Vec::new();
+
+    for (asset_id, mut indices) in by_asset {
+        indices.sort_unstable_by_key(|&i| inputs[i].proj_id);
+        let k = indices.len();
+        let mut sum = vec![0.0f32; dim];
+        let mut total_w = 0.0f32;
+        for &idx in &indices {
+            let w = if inputs[idx].is_doc_commented {
+                2.5
+            } else if inputs[idx].is_boilerplate {
+                0.25
+            } else {
+                1.0
+            };
+            total_w += w;
+            let vec_slice = &flat_vecs[idx * dim..(idx + 1) * dim];
+            for (s, &v) in sum.iter_mut().zip(vec_slice.iter()) {
+                *s += w * v;
+            }
+        }
+        let s_norm: f32 = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let coherence = s_norm / total_w.max(1e-6);
+        let n_chunks = if k > 25 {
+            k.div_ceil(25).clamp(2, 4)
+        } else if k >= 2 && coherence < 0.65 {
+            2.min(k)
+        } else {
+            1
+        };
+
+        if n_chunks == 1 {
+            l2_normalize_slice_safe(&mut sum);
+            let start_proj_id = inputs[indices[0]].proj_id;
+            let end_proj_id = inputs[indices[k - 1]].proj_id;
+            raw_clusters.push((
+                Depth0Cluster {
+                    cluster_id: next_cid,
+                    asset_id,
+                    start_proj_id,
+                    end_proj_id,
+                },
+                sum,
+            ));
+            next_cid = next_cid.saturating_add(1);
+        } else {
+            let chunk_size = k.div_ceil(n_chunks);
+            for chunk in indices.chunks(chunk_size) {
+                let mut c_sum = vec![0.0f32; dim];
+                for &idx in chunk {
+                    let w = if inputs[idx].is_doc_commented {
+                        2.5
+                    } else if inputs[idx].is_boilerplate {
+                        0.25
+                    } else {
+                        1.0
+                    };
+                    let vec_slice = &flat_vecs[idx * dim..(idx + 1) * dim];
+                    for (s, &v) in c_sum.iter_mut().zip(vec_slice.iter()) {
+                        *s += w * v;
+                    }
+                }
+                l2_normalize_slice_safe(&mut c_sum);
+                let start_proj_id = inputs[chunk[0]].proj_id;
+                let end_proj_id = inputs[chunk[chunk.len() - 1]].proj_id;
+                raw_clusters.push((
+                    Depth0Cluster {
+                        cluster_id: next_cid,
+                        asset_id,
+                        start_proj_id,
+                        end_proj_id,
+                    },
+                    c_sum,
+                ));
+                next_cid = next_cid.saturating_add(1);
+            }
+        }
+    }
+
+    let mut corpus_mean = vec![0.0f32; dim];
+    if !raw_clusters.is_empty() {
+        let inv_n = 1.0 / (raw_clusters.len() as f32);
+        for (_, v) in &raw_clusters {
+            for (m, &x) in corpus_mean.iter_mut().zip(v.iter()) {
+                *m += x * inv_n;
+            }
+        }
+        // Center each centroid by subtracting corpus_mean, with norm < 1e-6 uncentered fallback.
+        for (_, v) in &mut raw_clusters {
+            let centered: Vec<f32> = v
+                .iter()
+                .zip(corpus_mean.iter())
+                .map(|(&x, &m)| x - m)
+                .collect();
+            let norm: f32 = centered.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm >= 1e-6 && norm.is_finite() {
+                let inv = 1.0 / norm;
+                for (dst, &src) in v.iter_mut().zip(centered.iter()) {
+                    *dst = src * inv;
+                }
+            } else {
+                let _ = centered.len();
+            }
+        }
+    }
+
+    Ok(Depth0BuildOutput {
+        clusters: raw_clusters,
+        corpus_mean,
+    })
+}
+
+/// Dual-mode `orion-vdb` 0.5.0 vector router (`InMemory` for zero-FS/`wasm32`, `Fs` for `memmap2`).
+pub struct OrionRouter {
+    inner: OrionRouterInner,
+    clusters: Arc<RwLock<ClusterMap>>,
+    corpus_mean: Arc<RwLock<Option<Vec<f32>>>>,
+}
 
 impl OrionRouter {
     /// Creates an in-memory `OrionRouter` using `HnswGraph` + SQ8 without touching the filesystem.
     pub fn in_memory(dim: usize) -> Self {
-        Self(OrionRouterInner::InMemory(RwLock::new(MemRouterState::new(dim))))
+        Self {
+            inner: OrionRouterInner::InMemory(RwLock::new(MemRouterState::new(dim))),
+            clusters: Arc::new(RwLock::new(ClusterMap::default())),
+            corpus_mean: Arc::new(RwLock::new(None)),
+        }
     }
 
     /// Opens a persistent `orion-vdb` router at `path` (requires `feature = "fs-store"`).
@@ -353,7 +564,11 @@ impl OrionRouter {
             },
         )?;
         db.set_compaction_policy(CompactionPolicy::local_only());
-        Ok(Self(OrionRouterInner::Fs(RwLock::new(db))))
+        Ok(Self {
+            inner: OrionRouterInner::Fs(RwLock::new(db)),
+            clusters: Arc::new(RwLock::new(ClusterMap::default())),
+            corpus_mean: Arc::new(RwLock::new(None)),
+        })
     }
 
     /// Opens an existing `orion-vdb` router with `verify_checksum: false` for `< 2 ms` startup.
@@ -362,9 +577,204 @@ impl OrionRouter {
         Self::open(path)
     }
 
+    /// Cold-builds a `Depth 0` centroid + non-Fold router using `VectorDatabase::build_bulk` (`fs-store`)
+    /// or `MemRouter` (`orion-mem`), guarding against empty inputs (`&[]`).
+    pub fn build_depth0(
+        #[cfg_attr(not(feature = "fs-store"), allow(unused_variables))] path: Option<&Path>,
+        clusters: &[(Depth0Cluster, Vec<f32>)],
+        non_fold_entries: &[(SemanticId, Vec<f32>)],
+        corpus_mean: Vec<f32>,
+        dim: usize,
+    ) -> Result<Self, SemanticError> {
+        let mut raw_entries: Vec<(u64, &[f32])> =
+            Vec::with_capacity(clusters.len() + non_fold_entries.len());
+        for (c, vec) in clusters {
+            raw_entries.push((
+                SemanticId::new(SemanticKind::Fold, c.cluster_id).raw(),
+                vec.as_slice(),
+            ));
+        }
+        for (sid, vec) in non_fold_entries {
+            raw_entries.push((sid.raw(), vec.as_slice()));
+        }
+
+        let mut cmap = ClusterMap::default();
+        for (c, _) in clusters {
+            cmap.insert(*c);
+        }
+        let mean_opt = if corpus_mean.is_empty() {
+            None
+        } else {
+            Some(corpus_mean)
+        };
+
+        #[cfg(feature = "fs-store")]
+        if let Some(vdb_path) = path {
+            let router = if raw_entries.is_empty() {
+                Self::open(vdb_path)?
+            } else {
+                let mut db = VectorDatabase::build_bulk(
+                    vdb_path,
+                    &raw_entries,
+                    BuildOptions {
+                        ef_construction: 80,
+                        ..BuildOptions::default()
+                    },
+                )?;
+                db.set_compaction_policy(CompactionPolicy::local_only());
+                Self {
+                    inner: OrionRouterInner::Fs(RwLock::new(db)),
+                    clusters: Arc::new(RwLock::new(cmap)),
+                    corpus_mean: Arc::new(RwLock::new(mean_opt)),
+                }
+            };
+            return Ok(router);
+        }
+
+        let mut router = Self::in_memory(dim);
+        {
+            let mut guard = match &router.inner {
+                OrionRouterInner::InMemory(state) => state
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?,
+                #[cfg(feature = "fs-store")]
+                OrionRouterInner::Fs(_) => unreachable!(),
+            };
+            for &(raw_id, slice) in &raw_entries {
+                guard.entries.insert(raw_id, slice.to_vec());
+            }
+            guard.rebuild_graph()?;
+        }
+        router.clusters = Arc::new(RwLock::new(cmap));
+        router.corpus_mean = Arc::new(RwLock::new(mean_opt));
+        Ok(router)
+    }
+
+    /// Returns `(pending_delta_frames, pending_delta_bytes)` for `Fs` routers (`(0, 0)` for `InMemory`).
+    pub fn delta_stats(&self) -> (usize, u64) {
+        match &self.inner {
+            OrionRouterInner::InMemory(_) => (0, 0),
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(db) => db.read().map(|g| g.delta_stats()).unwrap_or((0, 0)),
+        }
+    }
+
+    /// Attaches loaded `Depth0Cluster` metadata and `corpus_mean` to an opened router.
+    pub fn set_depth0_metadata(&self, clusters: Vec<Depth0Cluster>, corpus_mean: Option<Vec<f32>>) {
+        if let Ok(mut guard) = self.clusters.write() {
+            *guard = ClusterMap::default();
+            for c in clusters {
+                guard.insert(c);
+            }
+        }
+        if let Ok(mut guard) = self.corpus_mean.write() {
+            *guard = corpus_mean;
+        }
+    }
+
+    /// Returns a snapshot of the in-memory `ClusterMap`.
+    pub fn cluster_map(&self) -> ClusterMap {
+        self.clusters.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Returns the persisted `corpus_mean` if present.
+    pub fn corpus_mean(&self) -> Option<Vec<f32>> {
+        self.corpus_mean.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Centers `query_vec` with `corpus_mean` when present (falling back on `norm < 1e-6`).
+    pub fn center_query_vec(&self, query_vec: &[f32]) -> Result<Vec<f32>, SemanticError> {
+        let mut norm = l2_normalize(query_vec)?;
+        if let Ok(guard) = self.corpus_mean.read() {
+            if let Some(mean) = guard.as_ref() {
+                if mean.len() == norm.len() {
+                    let centered: Vec<f32> = norm
+                        .iter()
+                        .zip(mean.iter())
+                        .map(|(&q, &m)| q - m)
+                        .collect();
+                    let n: f32 = centered.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if n >= 1e-6 && n.is_finite() {
+                        let inv = 1.0 / n;
+                        norm = centered.into_iter().map(|x| x * inv).collect();
+                    }
+                }
+            }
+        }
+        Ok(norm)
+    }
+
+    /// Batch-upserts vectors into the router (`upsert_batch` under `fs-store`).
+    pub fn upsert_batch(
+        &mut self,
+        items: &[(SemanticId, Vec<f32>)],
+        #[cfg_attr(not(feature = "fs-store"), allow(unused_variables))] sync_on_batch: bool,
+    ) -> Result<(), SemanticError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        match &self.inner {
+            OrionRouterInner::InMemory(state) => {
+                let mut guard = state
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                for (sid, vec) in items {
+                    let norm = l2_normalize(vec)?;
+                    guard.upsert(*sid, norm)?;
+                }
+                Ok(())
+            }
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(db) => {
+                let mut normed = Vec::with_capacity(items.len());
+                for (sid, vec) in items {
+                    normed.push((sid.raw(), l2_normalize(vec)?));
+                }
+                let slices: Vec<(u64, &[f32])> =
+                    normed.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+                let mut guard = db
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                guard.upsert_batch(&slices, sync_on_batch)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Batch-deletes vectors from the router (`delete_batch` under `fs-store`).
+    pub fn delete_batch(
+        &mut self,
+        ids: &[SemanticId],
+        #[cfg_attr(not(feature = "fs-store"), allow(unused_variables))] sync_on_batch: bool,
+    ) -> Result<(), SemanticError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        match &self.inner {
+            OrionRouterInner::InMemory(state) => {
+                let mut guard = state
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                for sid in ids {
+                    guard.delete(*sid)?;
+                }
+                Ok(())
+            }
+            #[cfg(feature = "fs-store")]
+            OrionRouterInner::Fs(db) => {
+                let raw_ids: Vec<u64> = ids.iter().map(|s| s.raw()).collect();
+                let mut guard = db
+                    .write()
+                    .map_err(|_| SemanticError::ModelLoad("router lock poisoned".to_string()))?;
+                guard.delete_batch(&raw_ids, sync_on_batch)?;
+                Ok(())
+            }
+        }
+    }
+
     /// Returns the number of vectors currently indexed in an in-memory router.
     pub fn len(&self) -> usize {
-        match &self.0 {
+        match &self.inner {
             OrionRouterInner::InMemory(state) => state.read().map(|g| g.entries.len()).unwrap_or(0),
             #[cfg(feature = "fs-store")]
             OrionRouterInner::Fs(_) => 0,
@@ -378,7 +788,7 @@ impl OrionRouter {
 
     /// Returns `true` when the catalog size has crossed `SMALL_CATALOG_SCAN_THRESHOLD` into HNSW.
     pub fn is_using_hnsw(&self) -> bool {
-        match &self.0 {
+        match &self.inner {
             OrionRouterInner::InMemory(state) => state
                 .read()
                 .map(|g| g.entries.len() >= SMALL_CATALOG_SCAN_THRESHOLD)
@@ -392,7 +802,7 @@ impl OrionRouter {
 impl VectorRouter for OrionRouter {
     fn upsert(&mut self, id: SemanticId, vec: &[f32]) -> Result<(), SemanticError> {
         let norm = l2_normalize(vec)?;
-        match &self.0 {
+        match &self.inner {
             OrionRouterInner::InMemory(state) => {
                 let mut guard = state
                     .write()
@@ -411,7 +821,7 @@ impl VectorRouter for OrionRouter {
     }
 
     fn delete(&mut self, id: SemanticId) -> Result<(), SemanticError> {
-        match &self.0 {
+        match &self.inner {
             OrionRouterInner::InMemory(state) => {
                 let mut guard = state
                     .write()
@@ -436,7 +846,7 @@ impl VectorRouter for OrionRouter {
         kinds: &[SemanticKind],
     ) -> Result<Vec<(SemanticId, f32)>, SemanticError> {
         let norm = l2_normalize(query_vec)?;
-        match &self.0 {
+        match &self.inner {
             OrionRouterInner::InMemory(state) => {
                 let guard = state
                     .read()
@@ -842,5 +1252,106 @@ mod tests {
         emb.embed_into("acquire guard", &mut out_b).unwrap();
         let dot: f32 = out_a.iter().zip(out_b.iter()).map(|(x, y)| x * y).sum();
         assert!(dot < 0.99);
+    }
+
+    #[test]
+    fn depth0_build_bulk_indexes_centroids_and_all_four_semantic_kinds() {
+        let embedder = FeatureHashEmbedder;
+        // 1) Empty-input guard: 0 inputs must succeed without VdbError::InvalidParameter.
+        let empty_out = super::build_depth0_centroids(&[], &embedder, 1).unwrap();
+        assert!(empty_out.clusters.is_empty());
+        let empty_router = super::OrionRouter::build_depth0(
+            None,
+            &empty_out.clusters,
+            &[],
+            empty_out.corpus_mean.clone(),
+            embedder.dim(),
+        )
+        .unwrap();
+        assert_eq!(empty_router.len(), 0);
+
+        // 2) Single-file NaN/zero-vector norm-floor fallback.
+        let single = [super::Depth1Input {
+            proj_id: 1,
+            asset_id: 10,
+            embed_text: "slab alloc cache",
+            is_doc_commented: true,
+            is_boilerplate: false,
+        }];
+        let single_out = super::build_depth0_centroids(&single, &embedder, 1).unwrap();
+        assert_eq!(single_out.clusters.len(), 1);
+        assert!(single_out.clusters[0].1.iter().all(|v| v.is_finite()));
+
+        // 3) >25 functions splits into multiple Depth 0 sub-centroids + preserves all 4 SemanticKinds.
+        let labels: Vec<String> = (1..=30).map(|i| format!("slab_fn_{i} alloc_{i}")).collect();
+        let many: Vec<super::Depth1Input<'_>> = labels
+            .iter()
+            .enumerate()
+            .map(|(idx, lbl)| super::Depth1Input {
+                proj_id: (idx as u32) + 1,
+                asset_id: 20,
+                embed_text: lbl,
+                is_doc_commented: false,
+                is_boilerplate: false,
+            })
+            .collect();
+        let many_out = super::build_depth0_centroids(&many, &embedder, 1).unwrap();
+        assert!(
+            many_out.clusters.len() >= 2,
+            "expected >25 symbols to split into >=2 Depth 0 clusters"
+        );
+        let non_fold = vec![
+            (
+                SemanticId::new(SemanticKind::ConceptEdge, 101),
+                embedder.embed("memory subsystem").unwrap(),
+            ),
+            (
+                SemanticId::new(SemanticKind::Blackboard, 202),
+                embedder.embed("lock ordering note").unwrap(),
+            ),
+            (
+                SemanticId::new(SemanticKind::Annotation, 303),
+                embedder.embed("warn stale cache").unwrap(),
+            ),
+        ];
+        let mem_router = super::OrionRouter::build_depth0(
+            None,
+            &many_out.clusters,
+            &non_fold,
+            many_out.corpus_mean.clone(),
+            embedder.dim(),
+        )
+        .unwrap();
+        assert_eq!(mem_router.delta_stats(), (0, 0));
+        assert_eq!(
+            mem_router
+                .search_kinds(
+                    &embedder.embed("memory subsystem").unwrap(),
+                    1,
+                    &[SemanticKind::ConceptEdge]
+                )
+                .unwrap()[0]
+                .0
+                .local_id(),
+            101
+        );
+
+        #[cfg(feature = "fs-store")]
+        {
+            let dir = std::env::temp_dir().join("holix_tdd_m21_004_build_bulk");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let vdb_path = dir.join("router.vdb");
+            let fs_router = super::OrionRouter::build_depth0(
+                Some(&vdb_path),
+                &many_out.clusters,
+                &non_fold,
+                many_out.corpus_mean,
+                embedder.dim(),
+            )
+            .unwrap();
+            assert_eq!(fs_router.delta_stats(), (0, 0));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -413,6 +413,7 @@ pub mod sqlite_db {
         decode_coord, decode_kinds, decode_tags_json, encode_coord, encode_kinds, encode_tags_json,
         modality_to_str, role_to_str, str_to_modality, str_to_role, IndexSnapshot, PersistError,
     };
+    use crate::store::Depth0Cluster;
     use crate::blackboard::BlackboardEntry;
     use crate::lattice_index::ConceptNode;
     use crate::store::{AssetRecord, FoldedProjection};
@@ -908,6 +909,278 @@ pub mod sqlite_db {
         Ok(Some(conn))
     }
 
+    /// Persists `depth0_clusters` and `corpus_mean` atomically (replacing previous `depth0_clusters`).
+    pub fn save_depth0_metadata(
+        path: &Path,
+        clusters: &[Depth0Cluster],
+        corpus_mean: &[f32],
+    ) -> Result<(), PersistError> {
+        let mut conn = open_configured(path)?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        tx.execute("DELETE FROM depth0_clusters", [])
+            .map_err(map_sql)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO depth0_clusters (cluster_id, asset_id, start_proj_id, end_proj_id) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(map_sql)?;
+            for c in clusters {
+                stmt.execute(params![
+                    i64::try_from(c.cluster_id)
+                        .map_err(|_| PersistError::CorruptSchema("cluster_id overflow".into()))?,
+                    i64::try_from(c.asset_id)
+                        .map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?,
+                    i64::from(c.start_proj_id),
+                    i64::from(c.end_proj_id),
+                ])
+                .map_err(map_sql)?;
+            }
+        }
+        let mut blob = Vec::with_capacity(corpus_mean.len() * 4);
+        for &v in corpus_mean {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        tx.execute(
+            "INSERT INTO corpus_mean (id, dim, mean_blob) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET dim = excluded.dim, mean_blob = excluded.mean_blob",
+            params![i64::try_from(corpus_mean.len()).unwrap_or(0), blob],
+        )
+        .map_err(map_sql)?;
+        tx.commit().map_err(map_sql)?;
+        Ok(())
+    }
+
+    /// Replaces `depth0_clusters` rows for a single `asset_id` atomically.
+    pub fn replace_depth0_clusters_for_asset(
+        path: &Path,
+        asset_id: u64,
+        clusters: &[Depth0Cluster],
+    ) -> Result<(), PersistError> {
+        let mut conn = open_configured(path)?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        let aid_i64 = i64::try_from(asset_id)
+            .map_err(|_| PersistError::CorruptSchema("asset_id overflow".into()))?;
+        tx.execute(
+            "DELETE FROM depth0_clusters WHERE asset_id = ?1",
+            params![aid_i64],
+        )
+        .map_err(map_sql)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO depth0_clusters (cluster_id, asset_id, start_proj_id, end_proj_id) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(map_sql)?;
+            for c in clusters {
+                stmt.execute(params![
+                    i64::try_from(c.cluster_id)
+                        .map_err(|_| PersistError::CorruptSchema("cluster_id overflow".into()))?,
+                    aid_i64,
+                    i64::from(c.start_proj_id),
+                    i64::from(c.end_proj_id),
+                ])
+                .map_err(map_sql)?;
+            }
+        }
+        tx.commit().map_err(map_sql)?;
+        Ok(())
+    }
+
+    /// Loads `Depth0Cluster` rows for the given `cluster_ids`.
+    pub fn load_depth0_clusters_for_ids(
+        path: &Path,
+        cluster_ids: &[u64],
+    ) -> Result<Vec<Depth0Cluster>, PersistError> {
+        if cluster_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = open_readonly_conn(path)? else {
+            return Ok(Vec::new());
+        };
+        let has_tbl: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='depth0_clusters')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        if !has_tbl {
+            return Ok(Vec::new());
+        }
+        let id_list = cluster_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT cluster_id, asset_id, start_proj_id, end_proj_id FROM depth0_clusters WHERE cluster_id IN ({id_list})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cid, aid, sp, ep) = row.map_err(map_sql)?;
+            out.push(Depth0Cluster {
+                cluster_id: u64::try_from(cid).unwrap_or(0),
+                asset_id: u64::try_from(aid).unwrap_or(0),
+                start_proj_id: u32::try_from(sp).unwrap_or(0),
+                end_proj_id: u32::try_from(ep).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Loads `Depth0Cluster` rows for a single `asset_id`.
+    pub fn load_depth0_clusters_for_asset(
+        path: &Path,
+        asset_id: u64,
+    ) -> Result<Vec<Depth0Cluster>, PersistError> {
+        let Some(conn) = open_readonly_conn(path)? else {
+            return Ok(Vec::new());
+        };
+        let has_tbl: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='depth0_clusters')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        if !has_tbl {
+            return Ok(Vec::new());
+        }
+        let aid_i64 = i64::try_from(asset_id).unwrap_or(0);
+        let mut stmt = conn
+            .prepare(
+                "SELECT cluster_id, asset_id, start_proj_id, end_proj_id FROM depth0_clusters WHERE asset_id = ?1 ORDER BY cluster_id",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![aid_i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cid, aid, sp, ep) = row.map_err(map_sql)?;
+            out.push(Depth0Cluster {
+                cluster_id: u64::try_from(cid).unwrap_or(0),
+                asset_id: u64::try_from(aid).unwrap_or(0),
+                start_proj_id: u32::try_from(sp).unwrap_or(0),
+                end_proj_id: u32::try_from(ep).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Loads the persisted `corpus_mean` vector if present.
+    pub fn load_corpus_mean(path: &Path) -> Result<Option<Vec<f32>>, PersistError> {
+        let Some(conn) = open_readonly_conn(path)? else {
+            return Ok(None);
+        };
+        let has_tbl: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_mean')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        if !has_tbl {
+            return Ok(None);
+        }
+        let row: Option<(i64, Vec<u8>)> = conn
+            .query_row("SELECT dim, mean_blob FROM corpus_mean WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok();
+        let Some((dim, blob)) = row else {
+            return Ok(None);
+        };
+        let expected_bytes = usize::try_from(dim).unwrap_or(0) * 4;
+        if blob.len() != expected_bytes || !blob.len().is_multiple_of(4) {
+            return Ok(None);
+        }
+        let vec = blob
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        Ok(Some(vec))
+    }
+
+    /// Loads the maximum `cluster_id` in `depth0_clusters` (0 if empty).
+    pub fn load_max_cluster_id(path: &Path) -> Result<u64, PersistError> {
+        let Some(conn) = open_readonly_conn(path)? else {
+            return Ok(0);
+        };
+        let has_tbl: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='depth0_clusters')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        if !has_tbl {
+            return Ok(0);
+        }
+        let max_id: Option<i64> = conn
+            .query_row("SELECT MAX(cluster_id) FROM depth0_clusters", [], |r| r.get(0))
+            .unwrap_or(None);
+        Ok(max_id.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+    }
+
+    /// Resolves `cluster_ids` to `Depth 1` `proj_id`s scoped strictly by `asset_id`.
+    pub fn load_depth1_proj_ids_for_clusters(
+        path: &Path,
+        clusters: &[Depth0Cluster],
+    ) -> Result<Vec<u32>, PersistError> {
+        if clusters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = open_readonly_conn(path)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT proj_id FROM projections WHERE asset_id = ?1 AND proj_id BETWEEN ?2 AND ?3 ORDER BY proj_id",
+            )
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for c in clusters {
+            let aid = i64::try_from(c.asset_id).unwrap_or(0);
+            let sp = i64::from(c.start_proj_id);
+            let ep = i64::from(c.end_proj_id);
+            let rows = stmt
+                .query_map(params![aid, sp, ep], |row| row.get::<_, i64>(0))
+                .map_err(map_sql)?;
+            for row in rows {
+                if let Ok(pid) = u32::try_from(row.map_err(map_sql)?) {
+                    if seen.insert(pid) {
+                        out.push(pid);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads `Depth 0` centroid, `ClusterMap`, and `corpus_mean` helper functions.
     pub fn load_sqlite_readonly(path: &Path) -> Result<IndexSnapshot, PersistError> {
         let Some(conn) = open_readonly_conn(path)? else {
             return Ok(IndexSnapshot::default());
@@ -1963,9 +2236,12 @@ pub mod sqlite_db {
 #[cfg(feature = "sqlite")]
 pub use sqlite_db::{
     annotations_for_asset_uri, insert_annotation, insert_blackboard_record,
-    list_semantic_edges_for, load_concepts_snapshot_sqlite, load_partial_snapshot_for_discover,
-    query_blackboard_records, search_fts, update_blackboard_status, upsert_semantic_edge,
-    AnnotationRecord, FtsHit, SemanticBlackboardRecord, SemanticEdge,
+    list_semantic_edges_for, load_concepts_snapshot_sqlite, load_corpus_mean,
+    load_depth0_clusters_for_asset, load_depth0_clusters_for_ids,
+    load_depth1_proj_ids_for_clusters, load_max_cluster_id, load_partial_snapshot_for_discover,
+    query_blackboard_records, replace_depth0_clusters_for_asset, save_depth0_metadata, search_fts,
+    update_blackboard_status, upsert_semantic_edge, AnnotationRecord, FtsHit,
+    SemanticBlackboardRecord, SemanticEdge,
 };
 
 /// Saves `IndexSnapshot` to `path` (using SQLite when `sqlite` feature is active).

@@ -27,6 +27,15 @@ pub struct AssetRecord {
     pub tags: BTreeMap<String, String>,
 }
 
+/// Contiguous `Depth 1` projection range belonging to one `Depth 0` semantic centroid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Depth0Cluster {
+    pub cluster_id: u64,
+    pub asset_id: u64,
+    pub start_proj_id: u32,
+    pub end_proj_id: u32,
+}
+
 /// Multi-layer folded token projection anchored to a validated asset coordinate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoldedProjection {
