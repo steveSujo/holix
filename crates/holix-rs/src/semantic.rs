@@ -391,6 +391,20 @@ pub struct Depth0BuildOutput {
     pub corpus_mean: Vec<f32>,
 }
 
+const MAX_DEPTH0_CLUSTER_SIZE: usize = 32;
+
+fn depth0_chunk_count(k: usize, coherence: f32) -> usize {
+    if k > MAX_DEPTH0_CLUSTER_SIZE {
+        k.div_ceil(MAX_DEPTH0_CLUSTER_SIZE)
+    } else if k > 25 {
+        2
+    } else if k >= 2 && coherence < 0.65 {
+        2.min(k)
+    } else {
+        1
+    }
+}
+
 fn l2_normalize_slice_safe(buf: &mut [f32]) -> f32 {
     let norm_sq: f32 = buf.iter().map(|v| v * v).sum();
     let norm = norm_sq.sqrt();
@@ -447,13 +461,7 @@ pub fn build_depth0_centroids(
         }
         let s_norm: f32 = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
         let coherence = s_norm / total_w.max(1e-6);
-        let n_chunks = if k > 25 {
-            k.div_ceil(25).clamp(2, 4)
-        } else if k >= 2 && coherence < 0.65 {
-            2.min(k)
-        } else {
-            1
-        };
+        let n_chunks = depth0_chunk_count(k, coherence);
 
         if n_chunks == 1 {
             l2_normalize_slice_safe(&mut sum);
@@ -896,13 +904,7 @@ impl OrionRouter {
         }
         let s_norm: f32 = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
         let coherence = s_norm / total_w.max(1e-6);
-        let n_chunks = if k > 25 {
-            k.div_ceil(25).clamp(2, 4)
-        } else if k >= 2 && coherence < 0.65 {
-            2.min(k)
-        } else {
-            1
-        };
+        let n_chunks = depth0_chunk_count(k, coherence);
 
         let mean_opt = self.corpus_mean();
         let mut new_clusters = Vec::with_capacity(n_chunks);
@@ -1286,6 +1288,55 @@ impl Embedder for M2vEmbedder {
         }
         l2_normalize_in_place(&mut out[..d])
     }
+
+    fn embed_batch_into(&self, texts: &[&str], out: &mut [f32]) -> Result<(), SemanticError> {
+        let d = self.dim();
+        let expected = texts.len().saturating_mul(d);
+        if out.len() < expected {
+            return Err(SemanticError::DimensionMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        if texts.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "fs-store")]
+        if texts.len() >= 64 {
+            let front_loaded: Vec<&str> = texts
+                .iter()
+                .map(|&text| {
+                    if text.len() > 4096 {
+                        let mut end = 4096;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        &text[..end]
+                    } else {
+                        text
+                    }
+                })
+                .collect();
+            match &self.kind {
+                M2vKind::Dim256(emb) => {
+                    let (chunks, _) = out[..expected].as_chunks_mut::<256>();
+                    emb.par_embed_batch_into(&front_loaded, chunks);
+                }
+                M2vKind::Dim384(emb) => {
+                    let (chunks, _) = out[..expected].as_chunks_mut::<384>();
+                    emb.par_embed_batch_into(&front_loaded, chunks);
+                }
+            }
+            for slot in out[..expected].chunks_exact_mut(d) {
+                l2_normalize_in_place(slot)?;
+            }
+            return Ok(());
+        }
+        for (i, t) in texts.iter().enumerate() {
+            self.embed_into(t, &mut out[i * d..(i + 1) * d])?;
+        }
+        Ok(())
+    }
 }
 
 /// Fuses lexical `FTS5` projection IDs and semantic vector hits using Reciprocal Rank Fusion.
@@ -1442,6 +1493,35 @@ mod tests {
         emb.embed_into("acquire guard", &mut out_b).unwrap();
         let dot: f32 = out_a.iter().zip(out_b.iter()).map(|(x, y)| x * y).sum();
         assert!(dot < 0.99);
+
+        // Batch >= 64 threshold + full 70-item parity + DimensionMismatch fail-closed guard.
+        let batch_inputs: Vec<String> = (0..70)
+            .map(|i| match i % 4 {
+                0 => "spin_lock queue".to_string(),
+                1 => "acquire guard".to_string(),
+                2 => "spin_lock acquire".to_string(),
+                _ => "queue guard".to_string(),
+            })
+            .collect();
+        let batch_texts: Vec<&str> = batch_inputs.iter().map(String::as_str).collect();
+        let mut short = vec![0.0f32; 256];
+        assert!(matches!(
+            emb.embed_batch_into(&batch_texts, &mut short),
+            Err(SemanticError::DimensionMismatch { .. })
+        ));
+        let mut batch_out = vec![0.0f32; 70 * 256];
+        emb.embed_batch_into(&batch_texts, &mut batch_out).unwrap();
+        let mut seq = [0.0f32; 256];
+        for (i, txt) in batch_texts.iter().enumerate() {
+            emb.embed_into(txt, &mut seq).unwrap();
+            let got = &batch_out[i * 256..(i + 1) * 256];
+            for (a, b) in seq.iter().zip(got.iter()) {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "batch parity mismatch at item {i}: seq={a} batch={b}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1699,6 +1779,38 @@ mod tests {
                 .sync_asset_depth0_batch(10, &edited_a, &embedder)
                 .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn depth0_build_splits_giant_assets_under_max_cluster_size() {
+        let embedder = FeatureHashEmbedder;
+        let labels: Vec<String> = (1..=300)
+            .map(|i| format!("header_macro_{i} val_{i}"))
+            .collect();
+        let inputs: Vec<super::Depth1Input<'_>> = labels
+            .iter()
+            .enumerate()
+            .map(|(idx, lbl)| super::Depth1Input {
+                proj_id: (idx as u32) + 1,
+                asset_id: 99,
+                embed_text: lbl,
+                is_doc_commented: false,
+                is_boilerplate: false,
+            })
+            .collect();
+        let built = super::build_depth0_centroids(&inputs, &embedder, 1).unwrap();
+        assert!(
+            built.clusters.len() >= 10,
+            "expected >=10 clusters for 300 symbols (max_cluster_size=32), got {}",
+            built.clusters.len()
+        );
+        for (c, _) in &built.clusters {
+            let span = (c.end_proj_id - c.start_proj_id) + 1;
+            assert!(
+                span <= 32,
+                "expected every Depth 0 cluster span <= 32, got {span} ({c:?})"
+            );
         }
     }
 }
