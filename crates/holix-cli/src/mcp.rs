@@ -746,23 +746,23 @@ fn coord_to_json(coord: Coordinate) -> Value {
     }
 }
 
-fn projection_item_json(
-    repo: &RepoRuntime,
+fn projection_item_json_from_store(
+    alias: &str,
+    root: &Path,
+    store: &IndexStore,
     p: &FoldedProjection,
     extra_unfolded: Option<Option<u32>>,
 ) -> Value {
-    let uri = repo
-        .cache
-        .store
+    let uri = store
         .asset(p.asset_id)
         .map(|a| a.uri.as_str())
         .unwrap_or("");
-    let rel_uri = repo_relative_uri(&repo.root, uri);
-    let ref_uri = format_projection_ref(&repo.alias, &rel_uri, p.coord);
+    let rel_uri = repo_relative_uri(root, uri);
+    let ref_uri = format_projection_ref(alias, &rel_uri, p.coord);
     let mut obj = json!({
         "proj_id": p.id,
         "asset_id": p.asset_id,
-        "repo": repo.alias,
+        "repo": alias,
         "ref": ref_uri,
         "uri": uri,
         "coord": coord_to_json(p.coord),
@@ -775,6 +775,14 @@ fn projection_item_json(
         }
     }
     obj
+}
+
+fn projection_item_json(
+    repo: &RepoRuntime,
+    p: &FoldedProjection,
+    extra_unfolded: Option<Option<u32>>,
+) -> Value {
+    projection_item_json_from_store(&repo.alias, &repo.root, &repo.cache.store, p, extra_unfolded)
 }
 
 fn resolve_asset_file_path(repo: &RepoRuntime, asset_uri: &str) -> PathBuf {
@@ -917,8 +925,9 @@ fn repo_mut<'a>(fed: &'a mut FederatedCache, alias: &str) -> Result<&'a mut Repo
     }
 }
 
-fn collect_concepts_and_blackboard(
-    repo: &RepoRuntime,
+fn collect_concepts_and_blackboard_from_snap(
+    alias: &str,
+    snap: &IndexSnapshot,
     query: Option<&str>,
     asset_id: Option<u64>,
     concepts_out: &mut Vec<Value>,
@@ -926,7 +935,7 @@ fn collect_concepts_and_blackboard(
 ) {
     const MAX_NOTES: usize = 5;
     let q_lower = query.map(str::to_ascii_lowercase);
-    for (node, gist) in repo.cache.snap.concept_nodes.values() {
+    for (node, gist) in snap.concept_nodes.values() {
         if concepts_out.len() >= MAX_NOTES {
             break;
         }
@@ -943,12 +952,12 @@ fn collect_concepts_and_blackboard(
                 "rank": node.rank,
                 "label": node.label,
                 "gist": truncate_summary(gist, 120),
-                "repo": repo.alias,
-                "ref": format_concept_ref(&repo.alias, &node.label),
+                "repo": alias,
+                "ref": format_concept_ref(alias, &node.label),
             }));
         }
     }
-    for entry in &repo.cache.snap.blackboard {
+    for entry in &snap.blackboard {
         if blackboard_out.len() >= MAX_NOTES {
             break;
         }
@@ -969,10 +978,27 @@ fn collect_concepts_and_blackboard(
                 "author": entry.author,
                 "summary": truncate_summary(&entry.summary, 120),
                 "asset_id": entry.asset_id,
-                "repo": repo.alias,
+                "repo": alias,
             }));
         }
     }
+}
+
+fn collect_concepts_and_blackboard(
+    repo: &RepoRuntime,
+    query: Option<&str>,
+    asset_id: Option<u64>,
+    concepts_out: &mut Vec<Value>,
+    blackboard_out: &mut Vec<Value>,
+) {
+    collect_concepts_and_blackboard_from_snap(
+        &repo.alias,
+        &repo.cache.snap,
+        query,
+        asset_id,
+        concepts_out,
+        blackboard_out,
+    );
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1125,20 +1151,28 @@ pub(crate) fn handle_federated_tool_call(
             let mut active_aliases = Vec::with_capacity(aliases.len());
             for alias in aliases {
                 let repo = repo_mut(fed, &alias)?;
-                if let Err(err) = repo.ensure_loaded() {
-                    if !strict && !repo.db_path.exists() {
+                if sel.parsed_ref.is_some() {
+                    if let Err(err) = repo.ensure_loaded() {
+                        if !strict && !repo.db_path.exists() {
+                            skipped_mounts.push(alias);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if repo.alias == "local" {
+                        let db_path = repo.db_path.clone();
+                        crate::sync::sync_dirty_assets(
+                            &mut repo.cache,
+                            &db_path,
+                            Duration::from_millis(500),
+                        )?;
+                    }
+                } else if !repo.db_path.exists() {
+                    if !strict {
                         skipped_mounts.push(alias);
                         continue;
                     }
-                    return Err(err);
-                }
-                if repo.alias == "local" {
-                    let db_path = repo.db_path.clone();
-                    crate::sync::sync_dirty_assets(
-                        &mut repo.cache,
-                        &db_path,
-                        Duration::from_millis(500),
-                    )?;
+                    return Err(format!("index db not found: {}", repo.db_path.display()));
                 }
                 active_aliases.push(alias);
             }
@@ -1212,6 +1246,8 @@ pub(crate) fn handle_federated_tool_call(
                 }
                 let effective_query = concept_query.as_deref().or(query);
 
+                let use_direct_sqlite = sel.parsed_ref.is_none();
+                let mut direct_snap_opt: Option<IndexSnapshot> = None;
                 let remaining = budget.saturating_sub(total_tokens);
                 if remaining > 0 {
                     let query_core = RetrievalQueryCore {
@@ -1225,7 +1261,122 @@ pub(crate) fn handle_federated_tool_call(
                         discovery_mode: true,
                     };
                     let db_path = repo.db_path.clone();
-                    let bundle = if effective_asset_id.is_some() {
+                    let mut direct_store_opt: Option<IndexStore> = None;
+
+                    let bundle = if use_direct_sqlite {
+                        use holix_rs::semantic::{SemanticKind, VectorRouter};
+                        let q_opt = effective_query.map(str::trim).filter(|s| !s.is_empty());
+                        let lex_ids: Vec<u32> = if let Some(ids) = fts_ids_for_alias {
+                            ids
+                        } else if let Some(q_str) = q_opt {
+                            holix_rs::persist::search_fts(
+                                &db_path,
+                                q_str,
+                                None,
+                                &required_tags,
+                                64,
+                            )
+                            .ok()
+                            .map(|hits| hits.into_iter().map(|h| h.proj_id).collect())
+                            .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let mut candidate_ids = lex_ids.clone();
+                        let mut active_router_embedder: Option<(
+                            std::sync::Arc<dyn holix_rs::semantic::Embedder>,
+                            usize,
+                        )> = None;
+                        if let Some(q_str) = q_opt {
+                            if !any_lexical_hit || !lex_ids.is_empty() {
+                                repo.cache.refresh_router(&db_path);
+                                let (embedder, router_dim) = repo.cache.resolve_embedder(&db_path);
+                                if let Some(router) = repo
+                                    .cache
+                                    .router
+                                    .as_ref()
+                                    .filter(|_| embedder.dim() == router_dim)
+                                {
+                                    if let Ok(q_vec) = embedder.embed(q_str) {
+                                        if let Ok(sem_hits) = router.search_kinds(
+                                            &q_vec,
+                                            64,
+                                            &[SemanticKind::Fold],
+                                        ) {
+                                            for (sid, _) in sem_hits {
+                                                if let Ok(pid) = u32::try_from(sid.local_id()) {
+                                                    if !candidate_ids.contains(&pid) {
+                                                        candidate_ids.push(pid);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    active_router_embedder = Some((embedder, router_dim));
+                                }
+                            }
+                        }
+
+                        let partial_snap = if q_opt.is_some() && candidate_ids.is_empty() {
+                            IndexSnapshot::default()
+                        } else {
+                            holix_rs::persist::load_partial_snapshot_for_discover(
+                                &db_path,
+                                &candidate_ids,
+                                effective_asset_id,
+                                64,
+                            )
+                            .map_err(|e| format!("{e:?}"))?
+                        };
+                        let (partial_store, _, _, _) =
+                            partial_snap.restore().map_err(|e| format!("{e:?}"))?;
+                        let bundle = if let Some(q_str) = q_opt {
+                            if !any_lexical_hit || !lex_ids.is_empty() {
+                                if let (Some((embedder, _)), Some(router)) =
+                                    (active_router_embedder.as_ref(), repo.cache.router.as_ref())
+                                {
+                                    holix_rs::blackboard::retrieve_context_hybrid_with_lexical(
+                                        &partial_store,
+                                        router,
+                                        embedder.as_ref(),
+                                        query_core,
+                                        64,
+                                        q_str,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                } else {
+                                    holix_rs::blackboard::retrieve_context_from_ids(
+                                        &partial_store,
+                                        query_core,
+                                        64,
+                                        &lex_ids,
+                                        &required_tags,
+                                    )
+                                }
+                            } else {
+                                holix_rs::blackboard::retrieve_context_from_ids(
+                                    &partial_store,
+                                    query_core,
+                                    64,
+                                    &lex_ids,
+                                    &required_tags,
+                                )
+                            }
+                        } else {
+                            holix_rs::blackboard::retrieve_context_with_tags(
+                                &partial_store,
+                                query_core,
+                                64,
+                                effective_query,
+                                &required_tags,
+                            )
+                        };
+                        direct_snap_opt = Some(partial_snap);
+                        direct_store_opt = Some(partial_store);
+                        bundle
+                    } else if effective_asset_id.is_some() {
                         holix_rs::blackboard::retrieve_context_with_tags(
                             &repo.cache.store,
                             query_core,
@@ -1306,11 +1457,19 @@ pub(crate) fn handle_federated_tool_call(
                         )
                     }
                     .ok_or_else(|| "budget packing failed".to_string())?;
+                    let active_snap = direct_snap_opt.as_ref().unwrap_or(&repo.cache.snap);
+                    let active_store = direct_store_opt.as_ref().unwrap_or(&repo.cache.store);
                     total_tokens = total_tokens.saturating_add(bundle.summary.total_tokens);
                     let mut seen_ann = std::collections::BTreeSet::new();
                     for p in &bundle.projections {
-                        items.push(projection_item_json(repo, p, None));
-                        if let Some((asset, _)) = repo.cache.snap.assets.get(&p.asset_id) {
+                        items.push(projection_item_json_from_store(
+                            &repo.alias,
+                            &repo.root,
+                            active_store,
+                            p,
+                            None,
+                        ));
+                        if let Some((asset, _)) = active_snap.assets.get(&p.asset_id) {
                             if let Ok(anns) = holix_rs::persist::annotations_for_asset_uri(
                                 &repo.db_path,
                                 &asset.uri,
@@ -1352,20 +1511,31 @@ pub(crate) fn handle_federated_tool_call(
                         }
                     }
                 }
-                if !repo.cache.snap.edges.is_empty() {
+                if !use_direct_sqlite && !repo.cache.snap.edges.is_empty() {
                     intersections.extend(
                         repo.cache
                             .lattice
                             .find_cross_document_intersections(&repo.cache.store),
                     );
                 }
-                collect_concepts_and_blackboard(
-                    repo,
-                    effective_query,
-                    effective_asset_id,
-                    &mut concepts,
-                    &mut blackboard,
-                );
+                if let Some(ref psnap) = direct_snap_opt {
+                    collect_concepts_and_blackboard_from_snap(
+                        &repo.alias,
+                        psnap,
+                        effective_query,
+                        effective_asset_id,
+                        &mut concepts,
+                        &mut blackboard,
+                    );
+                } else {
+                    collect_concepts_and_blackboard(
+                        repo,
+                        effective_query,
+                        effective_asset_id,
+                        &mut concepts,
+                        &mut blackboard,
+                    );
+                }
             }
 
             let mut out = json!({
@@ -1786,20 +1956,34 @@ pub(crate) fn handle_federated_tool_call(
 
             for alias in aliases {
                 let repo = repo_mut(fed, &alias)?;
-                if let Err(err) = repo.ensure_loaded() {
-                    if !strict && !repo.db_path.exists() {
+                let mut direct_concepts_snap: Option<IndexSnapshot> = None;
+                if sel.parsed_ref.is_some() || asset_id.is_some() {
+                    if let Err(err) = repo.ensure_loaded() {
+                        if !strict && !repo.db_path.exists() {
+                            skipped_mounts.push(alias);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if repo.alias == "local" {
+                        let db_path = repo.db_path.clone();
+                        crate::sync::sync_dirty_assets(
+                            &mut repo.cache,
+                            &db_path,
+                            Duration::from_millis(500),
+                        )?;
+                    }
+                } else if !repo.db_path.exists() {
+                    if !strict {
                         skipped_mounts.push(alias);
                         continue;
                     }
-                    return Err(err);
-                }
-                if repo.alias == "local" {
-                    let db_path = repo.db_path.clone();
-                    crate::sync::sync_dirty_assets(
-                        &mut repo.cache,
-                        &db_path,
-                        Duration::from_millis(500),
-                    )?;
+                    return Err(format!("index db not found: {}", repo.db_path.display()));
+                } else {
+                    direct_concepts_snap = Some(
+                        holix_rs::persist::load_concepts_snapshot_sqlite(&repo.db_path)
+                            .map_err(|e| format!("{e:?}"))?,
+                    );
                 }
 
                 let mut effective_concept_id = concept_node_id;
@@ -1815,27 +1999,28 @@ pub(crate) fn handle_federated_tool_call(
                     }
                 }
 
-                total_concepts += repo.cache.snap.concept_nodes.len();
-                total_blackboard += repo.cache.snap.blackboard.len();
+                let active_snap = direct_concepts_snap.as_ref().unwrap_or(&repo.cache.snap);
+                total_concepts += active_snap.concept_nodes.len();
+                total_blackboard += active_snap.blackboard.len();
 
                 let mut edges_by_dst: std::collections::HashMap<
                     u32,
                     Vec<&(NodeRefCore, u32, holix_core_verified::lattice::EdgeRole)>,
                 > = std::collections::HashMap::new();
-                for edge in &repo.cache.snap.edges {
+                for edge in &active_snap.edges {
                     edges_by_dst.entry(edge.1).or_default().push(edge);
                 }
                 let mut bb_by_concept: std::collections::HashMap<
                     u32,
                     Vec<&holix_rs::blackboard::BlackboardEntry>,
                 > = std::collections::HashMap::new();
-                for entry in &repo.cache.snap.blackboard {
+                for entry in &active_snap.blackboard {
                     if let Some(cid) = entry.concept_node_id {
                         bb_by_concept.entry(cid).or_default().push(entry);
                     }
                 }
 
-                for (node, gist) in repo.cache.snap.concept_nodes.values() {
+                for (node, gist) in active_snap.concept_nodes.values() {
                     if concepts_out.len() >= limit {
                         break;
                     }
@@ -1942,7 +2127,7 @@ pub(crate) fn handle_federated_tool_call(
                     }));
                 }
 
-                for entry in &repo.cache.snap.blackboard {
+                for entry in &active_snap.blackboard {
                     if unlinked_blackboard.len() >= limit {
                         break;
                     }

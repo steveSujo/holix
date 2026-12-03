@@ -8,7 +8,7 @@ use std::sync::RwLock;
 #[cfg(feature = "fs-store")]
 use orion::database::{CompactionPolicy, VdbOpenOptions, VectorDatabase};
 use orion::error::VdbError;
-use orion::graph::{HnswConfig, HnswGraph};
+use orion::graph::{BuildOptions, HnswConfig, HnswGraph};
 use orion::types::{adc_l2_sq8, quantize_sq8, DistanceMetric, QuantizedVector};
 #[cfg(feature = "fs-store")]
 use orion::types::Vector;
@@ -221,7 +221,10 @@ impl MemRouterState {
             dim,
             entries: HashMap::new(),
             sq8: HashMap::new(),
-            graph: HnswGraph::new(HnswConfig::default()),
+            graph: HnswGraph::new(HnswConfig {
+                ef_construction: 200,
+                ..HnswConfig::default()
+            }),
         }
     }
 
@@ -235,12 +238,13 @@ impl MemRouterState {
         let qv = quantize_sq8(&norm);
         let _ = adc_l2_sq8(&norm, &qv)?;
         self.sq8.insert(id.raw(), qv);
-        if self.entries.contains_key(&id.raw()) {
-            self.entries.insert(id.raw(), norm);
-            self.rebuild_graph()?;
-        } else {
-            self.graph.insert_slice(id.raw(), &norm, DistanceMetric::L2)?;
-            self.entries.insert(id.raw(), norm);
+        let was_present = self.entries.insert(id.raw(), norm).is_some();
+        if self.entries.len() >= SMALL_CATALOG_SCAN_THRESHOLD {
+            if was_present || self.entries.len() == SMALL_CATALOG_SCAN_THRESHOLD {
+                self.rebuild_graph()?;
+            } else if let Some(v) = self.entries.get(&id.raw()) {
+                self.graph.insert_slice(id.raw(), v, DistanceMetric::L2)?;
+            }
         }
         Ok(())
     }
@@ -254,15 +258,24 @@ impl MemRouterState {
     }
 
     fn rebuild_graph(&mut self) -> Result<(), SemanticError> {
-        let mut graph = HnswGraph::new(HnswConfig::default());
-        let mut keys: Vec<u64> = self.entries.keys().copied().collect();
-        keys.sort_unstable();
-        for k in keys {
-            if let Some(v) = self.entries.get(&k) {
-                graph.insert_slice(k, v, DistanceMetric::L2)?;
-            }
+        if self.entries.len() < SMALL_CATALOG_SCAN_THRESHOLD {
+            self.graph = HnswGraph::new(HnswConfig::default());
+            return Ok(());
         }
-        self.graph = graph;
+        let mut pairs: Vec<(u64, &[f32])> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (*k, v.as_slice()))
+            .collect();
+        pairs.sort_unstable_by_key(|(k, _)| *k);
+        self.graph = HnswGraph::build_bulk(
+            &pairs,
+            BuildOptions {
+                ef_construction: 200,
+                ef_search: 256,
+                ..BuildOptions::default()
+            },
+        )?;
         Ok(())
     }
 

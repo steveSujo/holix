@@ -2622,7 +2622,7 @@ fn orion_0_4_mem_and_fs_store_modes_cosine_and_i64_bitcast_e2e() {
     let mut scale_router = OrionRouter::in_memory(64);
     let mut target_vec = [0.0f32; 64];
     FeatureHashEmbedder
-        .embed_into("needle_alpha_entry", &mut target_vec)
+        .embed_into("needle_alpha_entry bucket_0", &mut target_vec)
         .unwrap();
     scale_router
         .upsert(SemanticId::new(SemanticKind::Fold, 1), &target_vec)
@@ -2630,7 +2630,7 @@ fn orion_0_4_mem_and_fs_store_modes_cosine_and_i64_bitcast_e2e() {
     let mut buf = [0.0f32; 64];
     for i in 2..=1999u64 {
         FeatureHashEmbedder
-            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 19), &mut buf)
+            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 97), &mut buf)
             .unwrap();
         scale_router
             .upsert(SemanticId::new(SemanticKind::Fold, i), &buf)
@@ -2645,7 +2645,7 @@ fn orion_0_4_mem_and_fs_store_modes_cosine_and_i64_bitcast_e2e() {
 
     for i in 2000..=2005u64 {
         FeatureHashEmbedder
-            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 19), &mut buf)
+            .embed_into(&format!("filler_doc_{i} bucket_{}", i % 97), &mut buf)
             .unwrap();
         scale_router
             .upsert(SemanticId::new(SemanticKind::Fold, i), &buf)
@@ -2679,4 +2679,107 @@ fn orion_0_4_mem_and_fs_store_modes_cosine_and_i64_bitcast_e2e() {
         .unwrap();
     assert_eq!(ro_hits[0].0.local_id(), 7);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discover_queries_sqlite_directly_without_full_restore_or_stat() {
+    use holix_rs::ingest::ingest_bytes;
+    use holix_rs::persist::{save_snapshot, IndexSnapshot};
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join("holix_tdd_m21_003_direct_sql");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".holix")).unwrap();
+
+    let mut snap = IndexSnapshot::default();
+    for i in 0..100 {
+        let fname = format!("mod_{i:03}.rs");
+        let p = base.join(&fname);
+        let code = if i == 42 {
+            "/// Allocates slab cache.\npub fn target_slab_alloc() -> usize { 42 }\n".to_string()
+        } else {
+            format!("pub fn helper_{i}() -> usize {{ {i} }}\n")
+        };
+        std::fs::write(&p, &code).unwrap();
+        ingest_bytes(
+            &mut snap,
+            p.to_string_lossy().to_string(),
+            None,
+            "rs",
+            code.as_bytes(),
+            false,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    let db_path = base.join(".holix/index.db");
+    save_snapshot(&db_path, &snap).unwrap();
+
+    // Remove the 99 non-target files so a full-repo sync_dirty_assets scan would drop them or stat 100 files.
+    for i in 0..100 {
+        if i != 42 {
+            let _ = std::fs::remove_file(base.join(format!("mod_{i:03}.rs")));
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_holix");
+    let req_discover = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_discover",
+            "arguments": { "query": "target_slab_alloc", "max_token_budget": 256 }
+        }
+    });
+    let req_concepts = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "holix_concepts",
+            "arguments": { "query": "target_slab_alloc", "limit": 10 }
+        }
+    });
+    let mut child = Command::new(bin)
+        .arg("serve")
+        .env("HOLIX_TIMING", "1")
+        .current_dir(&base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req_discover}").unwrap();
+        writeln!(stdin, "{req_concepts}").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let mut lines = stdout.lines();
+    let disc: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let disc_payload: Value =
+        serde_json::from_str(disc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let projs = disc_payload["projections"].as_array().unwrap();
+    assert!(
+        projs.iter().any(|p| p["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("target_slab_alloc")),
+        "expected target_slab_alloc in discover output: {disc_payload}"
+    );
+    let concepts: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert!(concepts["result"].is_object());
+    assert!(
+        !stderr.contains("open_sqlite_ms="),
+        "holix_discover/holix_concepts must bypass full snap.restore(); stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("tool_call_ms="),
+        "expected HOLIX_TIMING=1 tool_call_ms on stderr; stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
