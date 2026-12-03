@@ -611,7 +611,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "holix-cli"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "clap",
  "holix-core-verified",
@@ -624,11 +624,11 @@ dependencies = [
 
 [[package]]
 name = "holix-core-verified"
-version = "2.2.0"
+version = "2.2.1"
 
 [[package]]
 name = "holix-rs"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "arborium-c",
  "arborium-python",
@@ -863,6 +863,7 @@ checksum = "617d7e9ed207afb55f7c59f73eb1cc6ecdc51afc9479bdc1d135dd29f4c0bb18"
 dependencies = [
  "crc32fast",
  "memmap2 0.9.12",
+ "rayon",
  "thiserror",
 ]
 
