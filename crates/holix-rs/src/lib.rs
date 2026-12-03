@@ -1,3 +1,10 @@
+//! Local-first context-folding runtime for `holix`.
+//!
+//! `holix-rs` defaults to a zero-FS, `wasm32`-compatible core and layers
+//! SQLite WAL/`FTS5` persistence (`sqlite`), `orion-vdb` HNSW routing
+//! (`orion-mem`, `semantic`), `m2v` embeddings (`m2v`, `m2v-par`), and
+//! filesystem stores (`fs-store`) behind Cargo feature flags.
+
 pub mod ast_queries;
 pub mod blackboard;
 pub mod hydrate;

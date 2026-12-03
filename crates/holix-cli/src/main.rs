@@ -60,7 +60,7 @@ enum Commands {
     Skill,
     /// Register a read-only or read-write mounted repository alias
     Mount {
-        /// Short alias used in holix://<alias>/... URIs
+        /// Short alias used in `holix://<alias>/...` URIs
         alias: String,
         /// Path to the mounted repository root
         path: PathBuf,

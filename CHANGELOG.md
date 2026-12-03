@@ -2,6 +2,43 @@
 
 All notable releases for `holix` follow Semantic Versioning 2.0.0.
 
+## [2.2.1] - 2026-12-03
+
+### Added
+- `load_rerank_candidates_sqlite` and `load_asset_for_hydrate_sqlite` in `holix-rs::persist` for two-stage semantic fallback and zero-restore hydration.
+- Writable-only `idx_projections_asset_proj(asset_id, proj_id)` index and deterministic `ORDER BY proj_id ASC LIMIT ?4` per-cluster bounding in `load_depth1_proj_ids_for_clusters`.
+
+### Changed
+- Capped `MAX_DEPTH0_CLUSTER_SIZE = 32` in `holix-rs::semantic` (`depth0_chunk_count`) so large files never form mega-clusters, and gated `M2vEmbedder::embed_batch_into` to `m2v::par_embed_batch_into` at `texts.len() >= 64` for `256` and `384` dims.
+- Short-circuited `Depth 0` unfold when `FTS5` hits are present in `holix_discover`, bounded semantic fallback to 16 clusters by 32 projections with `HashSet` deduplication, and bypassed `repo.ensure_loaded()` in `holix_hydrate` (`#b:` zero-projection lookup, `#sym`/`#p:` single-asset lookup, dirty local self-heal), cutting `linux_kernel` MCP query latency across 4 queries from `197.9 s` to `1.34 s`.
+
+## [2.2.0] - 2026-12-03
+
+### Added
+- `orion-vdb 0.5.0` `Depth 0` centroid router (`Depth0Cluster`, `ClusterMap`, `build_depth0_centroids`, `OrionRouter::build_depth0`, `search_depth0_and_rerank`, `sync_asset_depth0_batch`) with `CURRENT_ROUTER_VER = 2` and `PRAGMA user_version = 3` (`callees`, `depth0_clusters`, `corpus_mean`).
+- `HOLIX_TIMING=1` stderr stage timers in `holix serve`.
+
+### Changed
+- Persisted `projection_callees` in SQLite and added `load_partial_snapshot_for_discover` and `load_concepts_snapshot_sqlite` so `holix_discover` and `holix_concepts` bypass full `IndexSnapshot::restore()` and full-repo `stat` walks.
+- Grouped fallback AST/call extraction per asset and cut `linux_kernel` full ingest to `~57.5 s` with a `3–5 MB` `router.vdb`.
+
+## [2.1.0] - 2026-12-02
+
+### Added
+- Tree-sitter AST `parent_name`, attribute-aware doc comments, Python/TypeScript docstrings, and decoupled enriched `embed_text` from compact projection labels.
+- Standardized `blink-code-16m-256` external model pull and cached MCP embedder across `holix serve` queries.
+
+## [2.0.0] - 2026-12-01
+
+### Changed
+- **Breaking:** Made `holix-rs` `default = []` for a zero-FS core (`wasm32`-compatible `orion-mem` + `m2v`) and isolated filesystem storage behind `feature = "fs-store"`.
+- **Breaking:** Replaced `model2vec-rs` with `m2v` (`0.10.1`) and single-file CRC32 model pulls, upgraded to `orion-vdb 0.4.0`, and added zero-allocation `Embedder::embed_into` plus pure-Rust lexical fallback.
+
+## [1.5.1] - 2026-12-01
+
+### Changed
+- Restored `IndexStore` once per batch instead of per file, skipped dot-prefixed directories and pruned deleted paths during ingest, routed multi-word queries through `FTS5` with direct `proj_id` lookup, and pre-indexed edges and blackboard notes in `holix_concepts`.
+
 ## [1.5.0] - 2026-11-30
 
 ### Added
